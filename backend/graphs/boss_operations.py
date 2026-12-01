@@ -8,7 +8,7 @@ from backend.adapters.dsh import RuntimeBlocked
 from packages.contracts.research import digest
 
 
-def normalize_operations(final_output, next_step, lines):
+def normalize_operations(final_output, next_step, lines, source_line_id=None):
     """Resolve user-facing targets and reject conflicts before any vote or effect."""
     catalog = {}
     for line in lines:
@@ -64,6 +64,14 @@ def normalize_operations(final_output, next_step, lines):
         if fingerprint not in seen:
             seen.add(fingerprint)
             result.append(operation)
+    source = next((line for line in lines if line["line_id"] == source_line_id), None)
+    if (source and source.get("phase") == "waiting_boss" and not source.get("finish_requested")
+            and source_line_id not in by_line):
+        raise ValueError(
+            f"提交来源研究线 {source_line_id} 正在 waiting_boss，必须明确后续处置。"
+            "仅 report 只生成阶段报告，不能处置该线；请选择 dispatch 并在 operations 中为该线提供 "
+            "research（继续）、change_direction（新 objective）或 finish_line（结束），可同时添加 report；"
+            "或选择 finish_lines 并将该线列入 targets，或明确 finish_project。")
     return result
 
 
@@ -113,7 +121,8 @@ class BossOperationService:
             next_step = saved["next_step"]
         else:
             final_output, next_step = discussion["final_output"], discussion["next_step"]
-            operations = normalize_operations(final_output, next_step, context["lines"])
+            operations = normalize_operations(final_output, next_step, context["lines"],
+                context.get("line_id") or task.get("payload", {}).get("line_id"))
             # The immutable whole plan precedes every individual effect.
             with self.store.connect(True) as connection:
                 saved = self.store._get(connection, "boss_operation_plan", task_id)

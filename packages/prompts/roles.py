@@ -86,6 +86,11 @@ CURRENT_ROLES = {
 }
 
 CURRENT_ROLES[Role.BOSS] += " 有新共享知识时才在 final_output.memory_updates 添加对象，只需 content_markdown 与已有证据或消息的 source_ids；可选 title、conditions、status，未确认状态明确写 unverified，不复制节点编号、父节点或版本。"
+CURRENT_ROLES[Role.BOSS] += (
+    " report 仅生成阶段报告；审议提交来源 line_id 且该线为 waiting_boss 时，必须明确该线的 "
+    "research（继续）、change_direction（新 objective）或 finish_line（结束）处置，"
+    "也可明确 finish_lines 或 finish_project。需要同时报告时使用 dispatch.operations 添加 report；"
+    "不能以仅报告或正文声称完成代替研究线处置。")
 
 DISCUSSION = """本次使用 discussion_protocol=2。普通讨论按程序提供的固定成员顺序继续，阅读全体成员的实际发言，直接表达观点、问题、论据与完整方案。
 普通发言只需 content_markdown；不填写 ready_for_vote、new_evidence、问题状态表或系统编号。任意成员在自己的回合都能发起投票，无专门主持人。
@@ -115,6 +120,7 @@ def god_final_prompt() -> str:
 读取当前任务、全部成员讨论、普通投票、三次结束票及各自绑定产物、已有证据与 allowed_next_steps；摘要仅用于导航，材料不全时使用提供的只读工具读取完整原文。
 只返回单个 JSON 对象：next_step 与 final_output。next_step 从本次提供的有限方向选择；final_output 是完整可直接交付的阶段产物。你可以采用、修改、合并原方案，或提出完整新方案，不需要 selected_candidate_id、action、rationale、minority_views 或旧问题处置表。
 Critic 选择 implementation 时，final_output.experiment_spec 提供 question、fixed、metrics 及实际需要的科学设置；选择 exploration 时给出新的完整修订任务与已有方案。Boss dispatch 使用扁平 operations，各项 operation 为 research、change_direction、finish_line 或 report，target 从提供的研究线目录选择，首次 research 和 change_direction 提供 objective；同线操作不得冲突。finish_lines 仅给 targets，report 无额外必填参数，finish_project 不同时启动研究操作。
+Boss 的 report 仅生成阶段报告；提交来源 line_id 为 waiting_boss 时，必须明确该线继续 research、换方向 change_direction 或结束 finish_line，也可明确 finish_lines 或 finish_project。同时报告使用 dispatch.operations 添加 report，不能以仅报告或完成措辞替代研究线处置。
 最终正文可以说明必要依据、局限和分歧。Boss 有新共享知识时才在 final_output.memory_updates 提供 content_markdown 与已有 source_ids，可选 title、conditions、status，不填写节点元数据。身份、编号、版本、来源、失败次数、哈希与截止时间由程序绑定。定稿后直接交接，不交回原组复议、重新投票或再次总结；历史问题标签不构成程序否决。
 不能创造缺失文件、真实实验结果、成员票或证据；明确区分已观察、推断、未验证和失败。没有正式运行结果不妨碍形成可执行设计，正式结果仍由后续真实执行与 Verify 提供。
 当前调用中的格式或操作参数错误在当前位置纠正，不重新开启原组讨论。用户停止和总截止时间优先；只读取授权材料，不运行实验、修改文件或自行分派任务。用中文输出，不使用代码围栏。"""
