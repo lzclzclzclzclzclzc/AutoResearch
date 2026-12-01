@@ -102,6 +102,23 @@ Watch Dog 使用 SDK 的 `danger-full-access` 模式，可调用原生文件、�
 
 正式实验通过 `AUTORESEARCH_INPUT_DIR` 读取本计划绑定的用户数据目录，通过 `AUTORESEARCH_WORKSPACE_DIR` 获取本次可写输出目录；两者均为绝对路径。未配置外部输入时前者为空字符串。
 
+实现代码应将输入工具提供的相对路径接到数据根目录上，并在计算前检查文件；不要通过实验目录、`__file__` 或祖先/兄弟目录猜测数据位置。例如：
+
+```python
+import os
+from pathlib import Path
+
+root = os.environ["AUTORESEARCH_INPUT_DIR"]
+if not root:
+    raise ValueError("本实验需要配置输入数据目录")
+csv_path = Path(root) / "data/raw/winequality-red.csv"
+if not csv_path.is_file():
+    raise FileNotFoundError(f"所选数据目录中缺少输入文件：{csv_path}")
+# 从 csv_path 读取；metrics.json 等输出写入当前实验目录。
+```
+
+此约定供新生成的实现使用；旧代码中直接调用 `open("data/raw/...")` 的相对路径不会被自动改写。
+
 如果已经安装了**版本完全匹配**的官方 DSH CLI，可显式配置 `AUTORESEARCH_DSH_BIN` 使用官方 SDK 的公开 `dsh_bin` 参数。适配层会核对版本，不会静默退回其他模型或模拟模式。未设置时使用 SDK 打包运行时。
 
 ```powershell

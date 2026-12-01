@@ -114,4 +114,19 @@ async def test_unconfigured_input_and_workspace_do_not_inherit_parent_values(run
     assert metrics["value"] == "synthetic"
     assert metrics["input_dir"] == ""
     assert result["input_dir"] is None
+    assert runtime.contexts[0]["runtime_paths"]["input_dir"] is None
     assert Path(metrics["workspace"]) == Path(result["cwd"])
+
+
+@pytest.mark.asyncio
+async def test_generation_and_config_repair_receive_identical_runtime_path_contract(runtime):
+    scene = runtime
+    scene.bad_config_once = True
+    await implement(scene)
+    assert len(scene.contexts) == 2
+    initial, corrected = [context["runtime_paths"] for context in scene.contexts]
+    assert initial == corrected
+    assert initial["input_dir"] == str(scene.selected.resolve())
+    assert initial["input_env"] == "AUTORESEARCH_INPUT_DIR"
+    assert initial["workspace_env"] == "AUTORESEARCH_WORKSPACE_DIR"
+    assert scene.store.get("implementation", scene.state["implementation_id"])["actual_config"] == {"fixture": 1}
