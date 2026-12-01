@@ -1,0 +1,74 @@
+# Simplify Agent Contracts Implementation Plan
+
+> For agentic workers: use the established implementation and review workflow; keep each stage independently testable and commit it separately.
+
+**Goal:** Remove clearly redundant agent fields and their declaration-only checks on branch `simplify`.
+
+**Architecture:** Keep scientific decisions in existing narrative fields and keep executable actions, resource parameters, evidence snapshots and runtime fences structured. Preserve historical records and tolerate old response fields through the existing extra-field policy.
+
+**Tech Stack:** Python, Pydantic, LangGraph, FastAPI, React/TypeScript, pytest and Node tests.
+
+**Spec:** The approved analysis in this chat: implement the unambiguous simplifications first, with incremental local commits.
+
+## Constraints
+
+- Work on the requested `simplify` branch in the current checkout.
+- Preserve pre-existing untracked deployment and Hyperspace files.
+- Do not change ExperimentSpec's scientific plan representation, discussion voting rules, runtime fencing, resource scheduling, or evidence ownership.
+- Keep `scientific_observation`, executable actions and actual source references.
+- No external model calls, push, merge, or history rewriting.
+- Regenerate exported schemas with `.venv/Scripts/python.exe scripts/export_contracts.py` after contract changes.
+
+## Stage 1: Narrative response fields
+
+Files: `packages/contracts/research.py`, affected exported schemas, `backend/adapters/demo.py`, `packages/prompts/roles.py`, focused contract tests.
+
+- Remove `Implementation.dependencies`.
+- Remove `ResourceAdvice.reason`, `MonitorDecision.rationale/limitations`, `RunAssessment.rationale/proposed_changes`, `StageReport.evidence_ids/limitations`.
+- Preserve all explanations, limitations and report citations in `content_markdown`, including the Demo's actual content.
+- Keep early-stop rule selection and existing assessment actions unchanged.
+- Before editing production, verify these useful minimal payloads currently fail validation:
+
+```python
+ResourceAdvice.model_validate({"content_markdown": "Queue in arrival order.", "priority": 0})
+StageReport.model_validate({"title": "Report", "content_markdown": "Evidence and limitations."})
+```
+
+- Validate minimal and legacy response payloads, monitor behavior, output metadata and the demo workflow. Commit the whole stage.
+
+## Stage 2: Remove configuration echoes
+
+Files: `packages/contracts/research.py`, `backend/graphs/engine.py`, `backend/graphs/decomposition.py`, `backend/adapters/demo.py`, `packages/prompts/roles.py`, relevant tests and Implementation schema.
+
+- Replace the configuration-correction integration test with an implementation whose legacy `actual_config` disagrees with the frozen plan.
+- Expect one code turn, normal source persistence and Organizer handoff, and an unchanged frozen plan. Observe the regression fail first.
+- Remove `actual_config`, `assert_spec_unchanged`, the dedicated config repair/design-deadlock branch and the submission's echo.
+- Remove generated config echoes from decomposition invariants and Demo. Preserve original role, source paths, code hash and plan binding.
+- Check recovery still rejects invalid source paths and entrypoints. Run implementation, recovery, memory and workflow checks. Commit.
+
+## Stage 3: Recovery contracts
+
+Files: `packages/contracts/research.py`, `backend/graphs/arbitration.py`, `backend/graphs/decomposition.py`, `backend/graphs/engine.py`, `backend/adapters/demo.py`, `packages/prompts/roles.py`, affected schemas and recovery tests.
+
+- Remove unused `DecompositionPart.input_refs`, `DecompositionPlan.acceptance_checks`, `RepairOutputDecision.source_fields`, `GodDecisionBase.unresolved_issue_ids`.
+- Bind decomposition roles using the already persisted original role instead of requiring per-part `target_role` declarations.
+- Merge request-revision `allowed_changes/acceptance_checks` into `instructions`; retain old saved constraints when resuming historical decisions.
+- Keep DAG, merge order, schema, output ownership, evidence and role authorization checks.
+- Exercise a real split/merge and a revision handoff without the removed fields; validate legacy saved shapes remain resumable. Commit.
+
+## Stage 4: Unused resource profile
+
+Files owned by the parallel worker: `apps/api/main.py`, `apps/web/src/NewResearch.tsx`, `backend/persistence/store.py` (resource profile only), related config tests.
+
+- Remove the ineffective `resource_profile_id` from new project configuration and history import/export.
+- Continue accepting old saved/request data without introducing a new profile mechanism.
+- Keep real resources, concurrency and runtime configuration unchanged.
+- Run API/config tests and frontend build. Review and commit this stage independently.
+
+## Final verification
+
+- Run the relevant unit, contract and integration suite, then the full Python suite if the local runtime supports it.
+- Run frontend build and Node tests covering any changed UI contracts.
+- Obtain an independent diff review and resolve substantive findings.
+- Update README with current minimal output contracts and trust boundary.
+- Verify commit history, schema exports and remaining worktree state; report exact tests and commits.

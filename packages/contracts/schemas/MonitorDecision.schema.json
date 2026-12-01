@@ -21,26 +21,14 @@
       "default": null,
       "title": "Rule Id"
     },
-    "rationale": {
-      "title": "Rationale",
-      "type": "string"
-    },
     "evidence_log_hash": {
       "title": "Evidence Log Hash",
       "type": "string"
-    },
-    "limitations": {
-      "items": {
-        "type": "string"
-      },
-      "title": "Limitations",
-      "type": "array"
     }
   },
   "required": [
     "content_markdown",
     "request_early_stop",
-    "rationale",
     "evidence_log_hash"
   ],
   "title": "MonitorDecision",

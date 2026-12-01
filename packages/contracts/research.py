@@ -323,7 +323,6 @@ class Implementation(Contract):
     memory_mb: int = Field(default=256, ge=64)
     gpu_count: int = Field(default=0, ge=0)
     estimated_seconds: int = Field(default=60, ge=1)
-    dependencies: list[str] = Field(default_factory=list)
 
 
 class ExecutionCheck(Contract):
@@ -391,30 +390,23 @@ class BossReview(Review):
 class ResourceAdvice(Contract):
     content_markdown: str
     priority: int = 0
-    reason: str
 
 
 class MonitorDecision(Contract):
     content_markdown: str
     request_early_stop: bool
     rule_id: str | None = None
-    rationale: str
     evidence_log_hash: str
-    limitations: list[str] = Field(default_factory=list)
 
 
 class RunAssessment(Contract):
     content_markdown: str
     action: Literal["package", "repair_implementation", "request_spec_revision"]
-    rationale: str
-    proposed_changes: list[str] = Field(default_factory=list)
 
 
 class StageReport(Contract):
     title: str
     content_markdown: str
-    evidence_ids: list[str]
-    limitations: list[str]
 
 
 ArbitrationAction = Literal["select_candidate", "repair_output", "request_revision", "request_evidence",

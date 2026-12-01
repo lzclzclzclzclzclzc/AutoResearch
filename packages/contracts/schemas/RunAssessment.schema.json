@@ -13,23 +13,11 @@
       ],
       "title": "Action",
       "type": "string"
-    },
-    "rationale": {
-      "title": "Rationale",
-      "type": "string"
-    },
-    "proposed_changes": {
-      "items": {
-        "type": "string"
-      },
-      "title": "Proposed Changes",
-      "type": "array"
     }
   },
   "required": [
     "content_markdown",
-    "action",
-    "rationale"
+    "action"
   ],
   "title": "RunAssessment",
   "type": "object"

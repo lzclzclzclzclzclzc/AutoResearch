@@ -153,7 +153,7 @@ class DemoRuntimeAdapter:
             value = {"spec_id": context["spec_id"], "version": context["spec_version"], "question": "演示：CPU 梯度下降拟合合成线性数据", "hypothesis": "在固定数据上 120 步梯度下降可降低均方误差", "fixed": {"seed": 42, "samples": 200, "epochs": 120, "learning_rate": 0.08}, "allowed_adjustments": {"paths": "line workspace only"}, "baseline": "零预测器", "data": {"source": "synthetic", "generator": "y=2*x+1+Gaussian(0,0.02)", "seed": 42}, "metrics": ["mse"], "design": {"comparison": "zero predictor vs fixed gradient descent", "repetitions": 1, "scope": "workflow demonstration only"}, "monitoring": {"signals": ["process_exit", "stdout_progress", "mse"], "window_epochs": 10}, "completion_criteria": "完成 120 个固定训练步并写出 metrics.json", "early_stop_rules": [{"signal": "nonfinite_mse", "action": "stop_and_package"}], "issues": [], "deadline_at": context["deadline_at"]}
         elif name == "Implementation":
             spec = context["spec"]
-            value = {"content_markdown": content, "spec_hash": digest(spec), "files": {"experiment.py": DEMO_CODE}, "entrypoint": "experiment.py", "arguments": [], "actual_config": spec["fixed"], "cpu_cores": 1, "memory_mb": 128, "gpu_count": 0, "estimated_seconds": 10, "dependencies": []}
+            value = {"content_markdown": content, "spec_hash": digest(spec), "files": {"experiment.py": DEMO_CODE}, "entrypoint": "experiment.py", "arguments": [], "actual_config": spec["fixed"], "cpu_cores": 1, "memory_mb": 128, "gpu_count": 0, "estimated_seconds": 10}
         elif name in {"Verification", "LegacyVerification"}:
             metrics = context["submission"].get("metrics", {})
             ok = context["submission"].get("run", {}).get("state") in {"completed", "succeeded"} and all(metrics.get(k) == v for k, v in {"seed": 42, "samples": 200, "epochs": 120}.items())
@@ -171,13 +171,13 @@ class DemoRuntimeAdapter:
         elif name == "BossDecision":
             value = boss_decision()
         elif name == "ResourceAdvice":
-            value = {"content_markdown": content, "priority": 0, "reason": "CPU 示例按等待顺序排期，实际容量由资源服务判断"}
+            value = {"content_markdown": content + "\nCPU 示例按等待顺序排期，实际容量由资源服务判断。", "priority": 0}
         elif name == "MonitorDecision":
-            value = {"content_markdown": content, "request_early_stop": False, "rule_id": None, "rationale": "根据真实进程状态继续观测", "evidence_log_hash": context["evidence_log_hash"], "limitations": []}
+            value = {"content_markdown": content + "\n根据真实进程状态继续观测。", "request_early_stop": False, "rule_id": None, "evidence_log_hash": context["evidence_log_hash"]}
         elif name == "RunAssessment":
-            value = {"content_markdown": content, "action": "package", "rationale": "演示保留真实执行失败并提交 Verify", "proposed_changes": []}
+            value = {"content_markdown": content + "\n演示保留真实执行失败并提交 Verify。", "action": "package"}
         elif name == "StageReport":
-            value = {"title": "CPU 工作流演示报告", "content_markdown": content + "\n\n真实的 CPU 实验、日志和指标见下方冻结证据。讨论为演示脚本，不含真实模型请求。\n\n```json\n" + __import__("json").dumps(context.get("snapshot", {}), ensure_ascii=False, indent=2) + "\n```", "evidence_ids": context.get("evidence_ids", []), "limitations": ["本报告仅验收工作流，不作用户研究题目的科学结论"]}
+            value = {"title": "CPU 工作流演示报告", "content_markdown": content + "\n\n真实的 CPU 实验、日志和指标见下方冻结证据。讨论为演示脚本，不含真实模型请求。\n\n```json\n" + __import__("json").dumps(context.get("snapshot", {}), ensure_ascii=False, indent=2) + "\n```\n\n证据引用：" + "、".join(context.get("evidence_ids", [])) + "\n\n本报告仅验收工作流，不作用户研究题目的科学结论。"}
         else:
             raise RuntimeError(f"Unsupported fixture contract: {name}")
         return schema.model_validate(value).model_dump()

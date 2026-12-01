@@ -65,13 +65,6 @@
       "minimum": 1,
       "title": "Estimated Seconds",
       "type": "integer"
-    },
-    "dependencies": {
-      "items": {
-        "type": "string"
-      },
-      "title": "Dependencies",
-      "type": "array"
     }
   },
   "required": [

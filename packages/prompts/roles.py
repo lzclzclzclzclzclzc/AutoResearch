@@ -30,6 +30,10 @@ ROLES = {
     Role.PAPER: "根据冻结的证据快照写阶段报告，包含问题、方法、设置、真实结果、负结果、失败/提前停止、证据局限、Boss 判断和后续待办。数字及主要结论引用 artifact/run/submission ID。保留未通过与未验证状态。不写共享记忆、不自行补实验。",
 }
 
+ROLES[Role.ORGANIZER] += " 优先级的理由直接写在 content_markdown，不另填 reason。"
+ROLES[Role.IMPLEMENTATION] += " 监控和运行评估的理由、局限及修复建议直接写在 content_markdown，不另填 rationale、limitations 或 proposed_changes。"
+ROLES[Role.PAPER] += " 只返回 title 和 content_markdown；证据引用和局限完整写入正文，不另填 evidence_ids 或 limitations。"
+
 
 def role_prompt(role: Role, discussion_protocol: int = 1, verification_contract_version: int = 1) -> str:
     if role == Role.VERIFY and verification_contract_version == 2:
