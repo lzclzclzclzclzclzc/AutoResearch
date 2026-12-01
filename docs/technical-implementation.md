@@ -927,7 +927,6 @@ API 仅默认监听 `127.0.0.1`，网页与 API 同源，启动器建立本地�
   "description": "对照条件、已有代码与预期约束",
   "team": {"n": 2, "m1": 2, "m2": 2, "k": 3, "boss_members": 3},
   "provider_config_id": "deepseek-default",
-  "resource_profile_id": "local-default",
   "max_runtime_seconds": 3600
 }
 ```

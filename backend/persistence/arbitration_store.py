@@ -406,8 +406,12 @@ class ArbitrationStoreMixin:
         record = self._get(c, "arbitration_decision", request.get("decision_id", ""))
         if not record or record.get("decision_hash") != request.get("decision_hash"):
             raise _error("arbitration_not_decided", "收束需要已验证且持久保存的 God 判决")
+        # The immutable record may use a historical contract. Verify its saved
+        # representation before projecting onto the current shape for semantic checks.
+        if digest(record["decision"]) != request["decision_hash"]:
+            raise _error("arbitration_action_forbidden", "Boss 收束操作与冻结的 God 判决不匹配")
         judgment = GodDecision.model_validate(record["decision"]).model_dump()
-        if (judgment["action"] != "finish_scope" or digest(judgment) != request["decision_hash"]
+        if (judgment["action"] != "finish_scope"
                 or judgment["arbitration_id"] != arbitration_id or judgment["snapshot_hash"] != request["snapshot_hash"]
                 or "finish_scope" not in request["allowed_actions"]):
             raise _error("arbitration_action_forbidden", "Boss 收束操作与冻结的 God 判决不匹配")

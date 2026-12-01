@@ -53,15 +53,13 @@ async def runtime(tmp_path, monkeypatch, request):
     state = {"research_id": project["id"], "line_id": "line-01", "spec_id": spec.spec_id,
         "direction_epoch": 1, "cycle_id": "cycle", "revision": 1, "task_id": "input-task"}
     scene = SimpleNamespace(engine=engine, store=store, runner=runner, state=state, selected=selected,
-        contexts=[], bad_config_once=False)
+        contexts=[])
     original = engine.demo._produce_turn
     async def model(**args):
         output = await original(**args)
         if args["schema"].__name__ == "Implementation":
             scene.contexts.append(args["context"])
             output.update(files={"main.py": PROGRAM}, entrypoint="main.py")
-            if scene.bad_config_once and len(scene.contexts) == 1:
-                output["actual_config"] = {"fixture": 2}
         return output
     monkeypatch.setattr(engine.demo, "_produce_turn", model)
     try:
@@ -169,9 +167,11 @@ async def test_completed_attempt_rejoins_after_input_is_moved(runtime, tmp_path)
 
 
 @pytest.mark.asyncio
-async def test_generation_and_config_repair_receive_identical_runtime_path_contract(runtime):
+async def test_generation_and_code_repair_receive_identical_runtime_path_contract(runtime):
     scene = runtime
-    scene.bad_config_once = True
+    await implement(scene)
+    initial_implementation_id = scene.state["implementation_id"]
+    scene.state["code_attempt"] = 2
     await implement(scene)
     assert len(scene.contexts) == 2
     initial, corrected = [context["runtime_paths"] for context in scene.contexts]
@@ -179,4 +179,6 @@ async def test_generation_and_config_repair_receive_identical_runtime_path_contr
     assert initial["input_dir"] == str(scene.selected.resolve())
     assert initial["input_env"] == "AUTORESEARCH_INPUT_DIR"
     assert initial["workspace_env"] == "AUTORESEARCH_WORKSPACE_DIR"
-    assert scene.store.get("implementation", scene.state["implementation_id"])["actual_config"] == {"fixture": 1}
+    assert initial_implementation_id != scene.state["implementation_id"]
+    for implementation_id in (initial_implementation_id, scene.state["implementation_id"]):
+        assert scene.store.get("implementation", implementation_id)["input_dir"] == initial["input_dir"]

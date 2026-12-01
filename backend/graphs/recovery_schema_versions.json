@@ -1,0 +1,99 @@
+{
+  "DecomposeTaskDecision": {
+    "current": "3e6b9b984474845f955485e56d3a58be6595d0b5d12ea45351438b090522b1b4",
+    "historical": [
+      "0cd65e1d01adf4c64b82df561feb8833cc2cb3fb764bb732ad4e556ac07e67ef"
+    ]
+  },
+  "DecompositionPart": {
+    "current": "f76a7501884e48e9654445a75c2637cb1cad7381fc89a72189a0bf4d35d70169",
+    "historical": [
+      "6baef306801d7f90ffd663e528da02355695c4b5d08b1cf37dd80d8bdfa0dd41"
+    ]
+  },
+  "DecompositionPlan": {
+    "current": "44d6aec791a698ee9f594f97826514e0a36b063adfeeb0d0e94137cbe6ad7b55",
+    "historical": [
+      "8c91ecec0cfb9cda4fcbcec74b26a5ca51b22138d200d368c201afb3f7da8f93"
+    ]
+  },
+  "FinishScopeDecision": {
+    "current": "56cab7358db996d5aa27e88014d55abaa776de03ebd0028b28f72a4dbcd92fc4",
+    "historical": [
+      "a018adf3422db3a876f8d1a65ccf7322a33d90d4f355d84811abc8e8a72eb59f"
+    ]
+  },
+  "GodDecision": {
+    "current": "413108a085b6e0ed3a3e7bfef191a80c9f509173dd1bac61a5fa20ca779df40d",
+    "historical": [
+      "2222dd73c523783f91bba6eef62ad39bdf0ddd6ec710d316d08fa91f5a305876"
+    ]
+  },
+  "GodDecisionBase": {
+    "current": "7e08a3a9d6fabafeb6ff541a12af1c13a45117032d13ae2f0c95fc463abbbe7a",
+    "historical": [
+      "cd36947b6ab094ae6323041e093d891cf50b0cf16c36a68b067c3f73e63001d2"
+    ]
+  },
+  "Implementation": {
+    "current": "de4745662bdd8070eed6b2904e5034f3a7a159d914ce5443b66a37943a96a427",
+    "historical": [
+      "06ad908a24b56ef94c9c72468258e0481a57e589c619a739b185a4f1fbe8b62b",
+      "906e088abc21a56003775b0bb96b08dbd5c17de3c6edc3ec18a670e6c91fc9f4"
+    ]
+  },
+  "MonitorDecision": {
+    "current": "c4deee6fc223be1d64b7a4bbf3601760e3bd5f8bab21846556648783818194fb",
+    "historical": [
+      "5b0ee2466d7d75b520e25ed8a5599a3380e364b442598d4503b75972594d22c8"
+    ]
+  },
+  "NeedsExternalInputDecision": {
+    "current": "961529f4f130f6e9d47ec9ede349819c3f0f9bb3ef00020a01fd1d4105e78e31",
+    "historical": [
+      "5f64d5c9ec1b6bc257867fd64bd65c31de5dd3b4efdf5f4995d43b80a0d4ff6d"
+    ]
+  },
+  "RepairOutputDecision": {
+    "current": "49fbfb920265ef120f6f634436f66d2fc0d35c7d5b716bc2c7e991cdca1aabfb",
+    "historical": [
+      "43cecdc12d6244f9b6003b5cb69c7ba1e49f58b04952efa604e35df7bcde2cc3"
+    ]
+  },
+  "RequestEvidenceDecision": {
+    "current": "1c18ef342ec42deacd7be4c14c389d4d3655e8f78f753a7e963808f719638019",
+    "historical": [
+      "61d2e8ffe0af3a78b01fe9f02a874c9c6bf61d080a0a79a52ebde0670b415d19"
+    ]
+  },
+  "RequestRevisionDecision": {
+    "current": "2f15a53ca62935f60933546626cb5bcdd3400618ff3abc8cd570e4530569a761",
+    "historical": [
+      "0e3f4a83167f8dda80dbb447f2b5dd4bf5ea0337ca5c3684c790f9e38a161f13"
+    ]
+  },
+  "ResourceAdvice": {
+    "current": "9ed7691be723d9509943adbba746326b79fc0628ba39b6e5cfd6b3aa6f0f60ac",
+    "historical": [
+      "526b86cc4968108f56701556a7cd82b11416540c7e43f37b0c79feaabe2ac40c"
+    ]
+  },
+  "RunAssessment": {
+    "current": "c27e996444575d883558883a9992f93faf0d4f420e61cea76cd0f5e89a0241e2",
+    "historical": [
+      "ea1676aed80c8d59d043075fd79ecc12973e79e7d23f8d559ac4117e94434900"
+    ]
+  },
+  "SelectCandidateDecision": {
+    "current": "132bfaf86d0da2a800402a1911cfafc021b9d7a39b4e3b9ae82350981d2e33a3",
+    "historical": [
+      "a18c44bbd2e8e71358624ef1b363f2959761581cf82e78cde8eb8a486c021b48"
+    ]
+  },
+  "StageReport": {
+    "current": "b048130697d623285523fe68cc13c138b24d3931aa66109e9d032264b7ec18db",
+    "historical": [
+      "5cea94e0fbf906f8fc4d4ced6311d25fe137b6a997171d01078aeb83a9fb5107"
+    ]
+  }
+}

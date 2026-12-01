@@ -23,7 +23,7 @@ from backend.runtime.control import ControlUnavailable
 from backend.runtime.evidence import validate_execution_checks, validate_report_facts
 from backend.persistence.store import StoreError
 from packages.contracts.research import (BossDecision, ExperimentSpec, Implementation, MessageReply, MonitorDecision, Proposal, ResourceAdvice,
-    Role, RunAssessment, StageReport, Verification, LegacyVerification, Issue, assert_spec_unchanged, digest, validate_issue_transition)
+    Role, RunAssessment, StageReport, Verification, LegacyVerification, Issue, digest, validate_issue_transition)
 from packages.prompts.roles import VERSION, role_prompt, discussion_prompt
 
 
@@ -201,6 +201,11 @@ class ResearchEngine:
         failure_id = "turn-failure-" + digest([research_id, agent_id, original_values["task_id"], original_values["turn_id"],
             original_values["schema"].model_json_schema(), original_values["context"]])
         saved_failure = self.store.get("turn_failure", failure_id)
+        if saved_failure is None:
+            from backend.graphs.recovery_schema import saved_turn_failure
+            saved_failure = saved_turn_failure(self.store, research_id, agent_id, original_values["task_id"],
+                original_values["turn_id"], original_values["schema"], original_values["context"],
+                root.get("id") or original_values["task_id"])
         root = current_task.get() or {}
         marker = root.get("recovery_marker") or {}
         if marker.get("resume_point") == "engine.validate_output":
@@ -314,7 +319,6 @@ class ResearchEngine:
                 raise ValueError("Implementation recovery needs the original frozen ExperimentSpec")
             spec = ExperimentSpec.model_validate(original["spec"])
             implementation = Implementation.model_validate(bind_metadata(Implementation, result, {"spec": spec.model_dump()}))
-            assert_spec_unchanged(spec, implementation)
             names = []
             for relative in implementation.files:
                 normalized = os.path.normpath(relative.replace("\\", "/")).replace("\\", "/")
@@ -650,17 +654,19 @@ class ResearchEngine:
                 line_id=line_id, output_validator=output_validator, decision_source="god",
                 arbitration_id=request["id"], repaired_for_agent_id=agent_id, **options)
         if action == "request_revision":
+            from packages.contracts.research import RequestRevisionDecision
             if decision["target_role"] != role:
                 raise ValueError("An output revision must remain with its original role")
             await self.arbitration.apply(request["id"], decision, effect_kind="request_revision")
+            # Apply the saved representation first so historical effect hashes
+            # stay stable, then fold its legacy constraints into the handoff.
+            instructions = RequestRevisionDecision.model_validate(decision).instructions
             self.store.put("recovery_revision", request["id"], {"agent_id": agent_id, "role": role,
-                "source_task_id": task_id, "source_turn_id": turn_id, "instructions": decision["instructions"],
-                "allowed_changes": decision["allowed_changes"], "acceptance_checks": decision["acceptance_checks"],
+                "source_task_id": task_id, "source_turn_id": turn_id, "instructions": instructions,
                 "recovery_chain_id": request["recovery_chain_id"]}, request["research_id"])
             result = await self.turn(request["research_id"], agent_id, role, task_id,
                 turn_id + ":god-revision:" + request["id"], schema,
-                {**context, "instruction": decision["instructions"], "god_revision_of": request["id"],
-                    "allowed_changes": decision["allowed_changes"], "acceptance_checks": decision["acceptance_checks"]},
+                {**context, "instruction": instructions, "god_revision_of": request["id"]},
                 conversation_id=conversation_id, line_id=line_id, output_validator=output_validator,
                 recovery_chain_id=request["recovery_chain_id"], **options)
             self.store.patch("recovery_revision", request["id"], status="fulfilled", result_hash=digest(result))
@@ -1021,6 +1027,32 @@ class ResearchEngine:
         return {"input_dir": binding["input_dir"], "input_env": "AUTORESEARCH_INPUT_DIR",
             "workspace_env": "AUTORESEARCH_WORKSPACE_DIR"}
 
+    def legacy_implementation_correction(self, state, implementation_id):
+        """Reuse a completed pre-upgrade correction without requesting a new one."""
+        repair_id = implementation_id + ":config-repair" + recovery_suffix()
+        if not self.store.get("implementation_config_repair", repair_id):
+            return None
+        watchdog = (current_task.get() or {}).get("watchdog_recovery_generation", 0)
+        turn_id = "code:config-repair" + (f":watchdog-{watchdog}" if watchdog else "") + recovery_suffix()
+        executions = self.store.list("execution", state["research_id"], task_id=implementation_id,
+            agent_id=f"{state['line_id']}/implementation", status="completed")
+        for execution in sorted(executions, key=lambda item: item.get("completed_at", ""), reverse=True):
+            candidate = execution.get("turn_id", "")
+            if not candidate.startswith(turn_id):
+                continue
+            suffix = candidate[len(turn_id):]
+            expanded = suffix.split(":")
+            if not (suffix in {"", ":repair"} or
+                    (suffix.startswith(":repair-") and suffix[len(":repair-"):].isdigit()) or
+                    (len(expanded) == 4 and expanded[:2] == ["", "more-output"]
+                     and all(part.isdigit() for part in expanded[2:]))):
+                continue
+            try:
+                return Implementation.model_validate(execution.get("output")).model_dump()
+            except ValueError:
+                continue
+        return None
+
     async def implement(self, state):
         await self.line_open(state)
         spec = self.spec(state)
@@ -1032,7 +1064,6 @@ class ResearchEngine:
             request = self.store.get("arbitration_request", marker["arbitration_id"])
             if marker["decision"]["action"] == "repair_output":
                 recovery = {"output": marker["decision"]["output"]}
-                assert_spec_unchanged(spec, Implementation.model_validate(recovery["output"]))
                 await self.arbitration.apply(request["id"], marker["decision"])
             elif marker["decision"]["action"] == "request_revision":
                 await self.arbitration.apply(request["id"], marker["decision"])
@@ -1043,7 +1074,9 @@ class ResearchEngine:
                 return {"implementation_route": "design", "revision": state["revision"] + 1}
             else:
                 await self.recover_action(request, marker["decision"], context={"spec": spec.model_dump()}, line_id=state["line_id"])
-        result = recovery["output"] if recovery else await self.turn(state["research_id"], f"{state['line_id']}/implementation", "implementation", implementation_id, "code", Implementation,
+        result = recovery["output"] if recovery else self.legacy_implementation_correction(state, implementation_id)
+        if result is None:
+            result = await self.turn(state["research_id"], f"{state['line_id']}/implementation", "implementation", implementation_id, "code", Implementation,
             {"instruction": "完整实现或修复冻结计划，返回相对路径源文件与 Python 入口，禁止改动固定配置。修复必须根据真实失败证据恢复既定方案", "spec": spec.model_dump(), "spec_hash": digest(spec.model_dump()), "direction_epoch": state["direction_epoch"],
 
              "runtime_paths": runtime_paths,
@@ -1053,68 +1086,6 @@ class ResearchEngine:
             conversation_id=implementation_id, line_id=state["line_id"])
         implementation = Implementation.model_validate(bind_metadata(Implementation, result, {"spec": spec.model_dump()}))
         await self.line_open(state)
-        try:
-            assert_spec_unchanged(spec, implementation)
-        except ValueError as error:
-            # A malformed configuration echo should be corrected by its author
-            # before reopening both scientific design groups. Never overwrite it.
-            repair_id = implementation_id + ":config-repair" + recovery_suffix()
-            if not self.store.get("implementation_config_repair", repair_id):
-                self.store.put("implementation_config_repair", repair_id, {"spec_id": state["spec_id"],
-                    "original_output": result, "reason": str(error), "status": "requested"}, state["research_id"])
-                self.store.emit(state["research_id"], "implementation.config_repair_requested",
-                    {"implementation_id": implementation_id, "spec_id": state["spec_id"]}, line_id=state["line_id"])
-            result = await self.turn(state["research_id"], f"{state['line_id']}/implementation", "implementation",
-                implementation_id, "code:config-repair", Implementation,
-                {"instruction": "纠正上次实现与冻结配置的不一致。actual_config 如提供应与 spec.fixed 一致，不得混入其他字段；系统哈希由程序填写。同步核查并修正源代码，禁止只改配置声明掩盖代码偏离。若认为冻结方案无法实现，保留真实不一致，交原设计组处理。返回完整实现。",
-                    "spec": spec.model_dump(), "spec_hash": digest(spec.model_dump()),
-
-                    "runtime_paths": runtime_paths,
-                    "configuration_error": str(error), "prior_implementation": result,
-                    "direction_epoch": state["direction_epoch"]},
-                conversation_id=implementation_id, line_id=state["line_id"])
-            implementation = Implementation.model_validate(bind_metadata(Implementation, result, {"spec": spec.model_dump()}))
-            self.store.patch("implementation_config_repair", repair_id,
-                status="corrected" if implementation.spec_hash == digest(spec.model_dump()) and implementation.actual_config == spec.fixed else "requires_design_revision")
-            await self.line_open(state)
-        try:
-            assert_spec_unchanged(spec, implementation)
-        except ValueError as error:
-            signature = digest([spec.fixed, implementation.actual_config, implementation.spec_hash == digest(spec.model_dump())])
-            previous_requests = self.store.list("spec_revision_request", state["research_id"], line_id=state["line_id"])
-            self.store.put("spec_revision_request", implementation_id, {"line_id": state["line_id"], "spec_id": state["spec_id"],
-                "signature": signature, "implementation_output": result, "reason": "Implementation 试图改变冻结的研究固定项，需要共同修订"}, state["research_id"])
-            self.store.create_message(state["research_id"], state["cycle_id"] + ":spec_revision", {"type": "system", "id": "policy"},
-                "实现配置与冻结方案不一致，已禁止执行并将修订请求同时交 Exploration / Critic。原始实现回复保留在对应会话。",
-                source_system="spec_policy", source_event_id=implementation_id,
-                recipients=[{"type": "group", "id": f"{state['line_id']}/exploration"}, {"type": "group", "id": f"{state['line_id']}/critic"}], kind="policy")
-            if state.get("code_attempt", 1) > 1 and state.get("run_id"):
-                return {"implementation_route": "package"}
-            if any(request.get("signature") == signature for request in previous_requests):
-                resolution = await self.arbitration.resolve(research_id=state["research_id"], source_task_id=state["task_id"],
-                    scope_kind="implementation", scope_id=state["cycle_id"], reason_code="design_deadlock", origin_node="line.implement",
-                    context={"spec": spec.model_dump(), "implementation_output": result, "signature": signature,
-                        "prior_revision_requests": previous_requests, "validation_error": str(error)}, target_schema=Implementation,
-                    allowed_actions=["repair_output", "request_revision", "finish_scope", "needs_external_input"],
-                    line_id=state["line_id"], output_validator=lambda output: assert_spec_unchanged(spec, Implementation.model_validate(output)))
-                request = self.store.get("arbitration_request", resolution["arbitration_id"])
-                if resolution["action"] == "repair_output":
-                    repaired = Implementation.model_validate(resolution["output"])
-                    assert_spec_unchanged(spec, repaired)
-                    self.store.put("implementation_recovery", implementation_id, {"output": repaired.model_dump(),
-                        "arbitration_id": request["id"]}, state["research_id"])
-                    await self.arbitration.apply(request["id"], resolution)
-                    # The next code attempt consumes the validated repair; no old file/plan is rewritten.
-                    self.store.close_recovery_chain(request["recovery_chain_id"])
-                    return {"implementation_route": "implement", "code_attempt": state.get("code_attempt", 1) + 1,
-                        "implementation_recovery_id": implementation_id}
-                if resolution["action"] == "request_revision":
-                    self.store.put("spec_revision_request", request["id"], {"line_id": state["line_id"], "spec_id": state["spec_id"],
-                        "reason": resolution["instructions"], "god_revision": resolution, "recovery_chain_id": request["recovery_chain_id"]}, state["research_id"])
-                    await self.arbitration.apply(request["id"], resolution, effect_kind="request_revision")
-                    return {"implementation_route": "design", "revision": state["revision"] + 1}
-                await self.recover_action(request, resolution, context={"spec": spec.model_dump()}, line_id=state["line_id"])
-            return {"implementation_route": "design", "revision": state["revision"] + 1}
         saved = self.store.get("implementation", implementation_id)
         if saved and saved.get("cwd"):
             workspace = Path(saved["cwd"])
@@ -1479,7 +1450,7 @@ class ResearchEngine:
         spec = self.spec(state)
         submission = {"cycle_id": state["cycle_id"], "line_id": state["line_id"], "spec_id": spec.spec_id, "spec_version": spec.version,
             "code_version": impl["code_version"], "code_versions": [item["code_version"] for item in implementations], "run_ids": [item.get("experiment_run_id", item["id"]) for item in runs], "runs": runs, "spec": spec.model_dump(), "run": run,
-            "actual_config": impl["actual_config"], "artifacts": artifacts, "logs": collected, "run_logs": run_logs, "status": "awaiting_verification",
+            "artifacts": artifacts, "logs": collected, "run_logs": run_logs, "status": "awaiting_verification",
             "runtime_assessments": self.store.list("run_assessment", state["research_id"], spec_id=state["spec_id"]),
             "verification_contract_version": 2,
             "memory_retries": [d for d in self.store.list("memory_retry", state["research_id"]) if d.get("spec_id") == state["spec_id"]],

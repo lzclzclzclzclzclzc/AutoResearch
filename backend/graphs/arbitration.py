@@ -11,6 +11,7 @@ from backend.adapters.dsh import ResearchStopped, RuntimeBlocked
 from backend.adapters.token_limits import MAX_OUTPUT_TOKENS
 from backend.persistence.store import TERMINAL, now
 from backend.graphs.tasks import ScopeResolved, current_task, recovery_suffix
+from backend.graphs.recovery_schema import historical_schema_candidates, saved_target_schema
 from packages.contracts.research import DecompositionPlan, GodDecision, Role, digest
 
 
@@ -93,27 +94,43 @@ class ArbitrationService:
             task = self.store.get("task", source_task_id)
             if task and task.get("status") == "running":
                 self.store.patch("task", source_task_id, execution_phase="arbitrating")
-        sections = clean_context(context)
+        base_sections = clean_context(context)
         if recovery_suffix():
-            sections["recovery_generation"] = root_task["recovery_generation"]
+            base_sections["recovery_generation"] = root_task["recovery_generation"]
         schema = target_schema.model_json_schema() if target_schema else {}
-        sections = {**sections, "target_schema": schema}
-        snapshot_hash = digest(sections)
-        revision = str(scope_revision or digest({k: sections.get(k) for k in
-            ("candidates", "issues", "spec", "direction_epoch", "target_schema", "original_task")}))
-        fingerprint = digest({"reason": reason_code, "node": origin_node, "context": sections})
-        key = digest([research_id, source_task_id, scope_kind, scope_id, revision,
-                      reason_code, fingerprint, snapshot_hash, 1])
-        arbitration_id = "arb-" + key[:40]
-        snapshot_id = arbitration_id + ":snapshot"
-        line = self.store.get("line", f"{research_id}:{line_id}") if line_id else None
-        created = datetime.now(timezone.utc)
-        deadline = min(created + timedelta(seconds=600), parse_time(p["deadline_at"]))
         actions = allowed_actions or (["decompose_task", "request_revision", "needs_external_input"]
             if reason_code == "model_output_truncated" else ["repair_output", "request_revision", "needs_external_input"])
         chain_id = recovery_chain_id or "chain-" + digest([research_id, source_task_id, scope_id, origin_node])[:40]
         if recovery_suffix() and not chain_id.endswith(recovery_suffix()):
             chain_id += recovery_suffix()
+        def frozen_identity(document):
+            frozen = {**base_sections, "target_schema": document}
+            snapshot_hash = digest(frozen)
+            revision = str(scope_revision or digest({k: frozen.get(k) for k in
+                ("candidates", "issues", "spec", "direction_epoch", "target_schema", "original_task")}))
+            fingerprint = digest({"reason": reason_code, "node": origin_node, "context": frozen})
+            key = digest([research_id, source_task_id, scope_kind, scope_id, revision,
+                          reason_code, fingerprint, snapshot_hash, 1])
+            return frozen, snapshot_hash, revision, fingerprint, "arb-" + key[:40]
+        sections, snapshot_hash, revision, fingerprint, arbitration_id = frozen_identity(schema)
+        if target_schema and not self.store.get("arbitration_request", arbitration_id):
+            for historical in historical_schema_candidates(self.store, research_id, target_schema, source_task_id):
+                candidate = frozen_identity(historical)
+                saved = self.store.get("arbitration_request", candidate[-1])
+                if (saved and saved["snapshot_hash"] == candidate[1]
+                        and saved["recovery_chain_id"] == chain_id and saved["allowed_actions"] == actions
+                        and saved.get("line_id") == line_id):
+                    try:
+                        saved_target_schema(self.store, saved, target_schema)
+                    except ValueError:
+                        continue
+                    schema = historical
+                    sections, snapshot_hash, revision, fingerprint, arbitration_id = candidate
+                    break
+        snapshot_id = arbitration_id + ":snapshot"
+        line = self.store.get("line", f"{research_id}:{line_id}") if line_id else None
+        created = datetime.now(timezone.utc)
+        deadline = min(created + timedelta(seconds=600), parse_time(p["deadline_at"]))
         request = {"arbitration_id": arbitration_id, "schema_version": 1, "policy_version": 1,
             "research_id": research_id, "source_task_id": source_task_id, "scope_kind": scope_kind,
             "scope_id": scope_id, "origin_node": origin_node, "origin_checkpoint": context.get("origin_checkpoint"),
@@ -322,8 +339,8 @@ class ArbitrationService:
             plan = DecompositionPlan.model_validate(decision["plan"])
             if plan.target_schema_hash != request["target_schema_hash"]:
                 raise ValueError("Decomposition must preserve the original schema")
-            if role and any(part.target_role != role for part in plan.parts):
-                raise ValueError("Decomposition cannot expand the original role permissions")
+            if role not in {r.value for r in Role if r != Role.GOD}:
+                raise ValueError("Decomposition requires an existing original research role")
             if hasattr(self.engine, "decompositions"):
                 self.engine.decompositions.validate_plan(request, decision, schema, context, role)
         if action == "select_candidate":
@@ -334,6 +351,10 @@ class ArbitrationService:
         if action == "repair_output":
             if not schema or decision["target_schema_hash"] != request["target_schema_hash"]:
                 raise ValueError("God repair must match the original target schema")
+            target = saved_target_schema(self.store, request, schema)
+            if digest(target) != digest(schema.model_json_schema()):
+                from backend.graphs.decomposition import validate_fragment
+                validate_fragment(decision["output"], target)
             if schema.__name__ == "Vote":
                 raise ValueError("God cannot generate a member Vote")
             if schema.__name__ in {"Verification", "LegacyVerification"}:

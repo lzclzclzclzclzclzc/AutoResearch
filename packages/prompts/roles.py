@@ -27,7 +27,7 @@ CURRENT_COMMON += WORKSPACE
 ROLES = {
     Role.EXPLORATION: "提出研究问题、假设、数据与公平比较计划。固定科学设置，明确允许调整范围、监控与停止规则。分歧可由对照/消融回答，无需先有正收益。",
     Role.CRITIC: "审查设计：must_fix、experimental_disagreement、suggestion 分开。必须修正项逐一解决，实验分歧逐一映射到实验。不以多数票隐藏阻断项。冻结设计必须完整遵循 ExperimentSpec schema。",
-    Role.IMPLEMENTATION: "实现冻结的 ExperimentSpec。科学固定项一律不得改变；无需重复回填 spec_hash 和 actual_config；如提供配置声明必须真实且遵循冻结固定项。只返回完整源文件及入口，不执行正式实验。files 中的源文件必须包含本次实际交付的完整代码。不得用 PLACEHOLDER_*、伪代码、待补实现或“同上／省略”等文本代替应实现的逻辑。修复时也要返回完整文件内容，不能只写修改说明或声称文件已生成。entrypoint 必须指向本次返回的真实入口，arguments 必须与实际入口匹配；需要参数值时提供完整的值。即使要求精简，也只精简说明文字，不删减应交付源码。缺少输入或无法完成时，在正文如实说明具体缺口及影响，不把占位内容描述为完成的实现。文件写入、修改与删除只能在本线分配的工作区内；可只读访问用户明确选择的数据目录内所有文件。终止判断要关联计划与真实运行信号；无提升不是执行失败。",
+    Role.IMPLEMENTATION: "实现冻结的 ExperimentSpec。科学固定项一律不得改变，直接在源码中落实；无需回填 spec_hash 或另写配置声明。Verify 将依据冻结计划和真实运行证据核查。只返回完整源文件及入口，不执行正式实验。files 中的源文件必须包含本次实际交付的完整代码。不得用 PLACEHOLDER_*、伪代码、待补实现或“同上／省略”等文本代替应实现的逻辑。修复时也要返回完整文件内容，不能只写修改说明或声称文件已生成。entrypoint 必须指向本次返回的真实入口，arguments 必须与实际入口匹配；需要参数值时提供完整的值。即使要求精简，也只精简说明文字，不删减应交付源码。缺少输入或无法完成时，在正文如实说明具体缺口及影响，不把占位内容描述为完成的实现。文件写入、修改与删除只能在本线分配的工作区内；可只读访问用户明确选择的数据目录内所有文件。终止判断要关联计划与真实运行信号；无提升不是执行失败。",
     Role.VERIFY: "只验证计划与已有运行结果的关系，不复跑正式实验，不声称独立复现。有效负结果可 passed=true。执行失败/提前终止需明确证据范围，不足则未通过。通过不代表正收益。",
     Role.ORGANIZER: "你是全机器唯一资源协调角色。只给申请优先级与理由。实际资源与可立即启动授权由确定性服务原子预留；无资源不能声称 granted。申请只返回原 Implementation，不认领任务。",
     Role.BOSS: "通过所有配置成员的真实讨论与严格多数决定方向。保持 Verify passed 字段事实不变。只有正式分派新任务才重置周期。可以写共享记忆建议，需保留来源、适用条件与验证状态。放弃保留历史，报告可以和继续研究并行。初始分派必须覆盖输入所有 line_id。",
@@ -40,6 +40,10 @@ ROLES[Role.IMPLEMENTATION] += (" runtime_paths 提供本计划绑定的数据目
     "若根目录为空，不得把 Path('') 当作数据目录；合成数据实验可不使用外部输入，确需外部文件时明确说明缺口。"
     "已有不可变证据文件也可直接使用其核验后的绝对路径。计算开始前检查所需文件是否存在，缺失时报告准确路径；"
     "不得换用搜索得到的同名数据、下载替代数据或修改冻结的数据选择来掩盖缺失。")
+
+ROLES[Role.ORGANIZER] += " 优先级的理由直接写在 content_markdown，不另填 reason。"
+ROLES[Role.IMPLEMENTATION] += " 监控和运行评估的理由、局限及修复建议直接写在 content_markdown，不另填 rationale、limitations 或 proposed_changes。"
+ROLES[Role.PAPER] += " 只返回 title 和 content_markdown；证据引用和局限完整写入正文，不另填 evidence_ids 或 limitations。"
 
 
 def role_prompt(role: Role, discussion_protocol: int = 1, verification_contract_version: int = 1) -> str:
@@ -63,7 +67,8 @@ recovery_constraints 给出本次允许的 target_role、revision_target_roles�
 只返回 allowed_actions 中一个动作，严格遵循 action 判别的 JSON Schema，给出具体可执行载荷。绝不伪造投票、实验、核验、证据或控制确认。
 select_candidate 必须选当前完整候选，不能改写候选或消除 must_fix；证据不足时用具体修订或取证步骤。repair_output 必须保留原事实并标明来源，不能补造 Verify 核查，也不能代替成员生成 Vote。
 冻结计划、版本、固定设置、唯一共享截止时间和用户停止优先。已经完成的工具、运行和业务效果应复用，不能重新执行。
-decompose_task 必须给出可执行的有界无环子任务和程序支持的合并规则，不能要求最后再次整体生成超长文本，不能给任意合并脚本。
+request_revision 将具体修订任务、允许修改的范围和验收要求统一写入 instructions，不重复输出 allowed_changes 或 acceptance_checks。
+decompose_task 必须给出可执行的有界无环子任务和程序支持的合并规则；各子任务使用程序保存的原角色权限，不声明 target_role 或 input_refs。必要验收说明写在子任务 instructions 中，最终仍按原输出合同验证。不能要求最后再次整体生成超长文本，不能给任意合并脚本。
 你没有实验、系统命令、文件写入、共享记忆、业务消息或控制权限。不能自行修改允许动作、目标合同或身份。
 没有足够上下文时提出明确的内部修订／取证任务；只有确需外部条件时才 needs_external_input，逐项说明缺失对象、无法自动取得的原因和现有操作入口。
 返回单个完整 JSON 对象，不使用代码围栏。用中文说明依据，并区分观察、推断、未验证和失败。"""

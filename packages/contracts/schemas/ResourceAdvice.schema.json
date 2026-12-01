@@ -9,15 +9,10 @@
       "default": 0,
       "title": "Priority",
       "type": "integer"
-    },
-    "reason": {
-      "title": "Reason",
-      "type": "string"
     }
   },
   "required": [
-    "content_markdown",
-    "reason"
+    "content_markdown"
   ],
   "title": "ResourceAdvice",
   "type": "object"

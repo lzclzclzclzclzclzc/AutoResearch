@@ -6,21 +6,10 @@
       "title": "Part Id",
       "type": "string"
     },
-    "target_role": {
-      "title": "Target Role",
-      "type": "string"
-    },
     "instructions": {
       "minLength": 1,
       "title": "Instructions",
       "type": "string"
-    },
-    "input_refs": {
-      "items": {
-        "type": "string"
-      },
-      "title": "Input Refs",
-      "type": "array"
     },
     "output_schema": {
       "additionalProperties": true,
@@ -45,7 +34,6 @@
   },
   "required": [
     "part_id",
-    "target_role",
     "instructions",
     "output_schema",
     "allowed_write_paths"

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import zipfile
@@ -14,6 +15,7 @@ from fastapi.testclient import TestClient
 from apps.api.main import Provider, create_app
 from backend.persistence import StoreError
 from backend.services.credentials import CredentialService
+from packages.prompts.roles import VERSION as PROMPT_VERSION
 
 
 class FakeControl:
@@ -163,6 +165,76 @@ def test_manual_name_and_history_configuration_are_independent_and_frozen(tmp_pa
     copied = c.post("/api/research", json={**body, "title": "第二次对照", "client_request_id": "copied-task",
         "team": saved["team"], "max_runtime_seconds": saved["max_runtime_seconds"]}).json()
     assert copied["title"] == "第二次对照" and copied["id"] != created["id"]
+
+
+def test_create_ignores_legacy_resource_profile_and_keeps_request_validation(tmp_path):
+    c, app = client(tmp_path)
+    body = {"title": "Legacy client", "topic": "Resource profile compatibility",
+        "client_request_id": "legacy-resource-profile", "mode": "demo"}
+    created = c.post("/api/research", json={**body, "resource_profile_id": "retired-profile"})
+    assert created.status_code == 201, created.text
+    project = created.json()
+    assert "resource_profile_id" not in project["config_snapshot"]
+    assert c.post("/api/research", json=body).json()["id"] == project["id"]
+    invalid = c.post("/api/research", json={**body, "unexpected_option": True})
+    assert invalid.status_code == 422
+    assert len(app.state.store.projects()) == 1
+
+
+def test_legacy_configuration_import_omits_retired_profile_without_rewriting_history(tmp_path):
+    c, app = client(tmp_path)
+    created = c.post("/api/research", json={"title": "Historical project", "topic": "Frozen config",
+        "client_request_id": "legacy-config", "mode": "demo"}).json()
+    legacy = {**created["config_snapshot"], "resource_profile_id": "retired-profile", "prompt_version": "2.1"}
+    app.state.store.update_project(created["id"], config_snapshot=legacy)
+    response = c.get(f"/api/research/{created['id']}/configuration")
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    assert "resource_profile_id" not in saved
+    assert saved["team"]["n"] == legacy["team"]["n"]
+    assert saved["model_concurrency"] == legacy["team"]["model_concurrency"]
+    snapshot = c.get(f"/api/research/{created['id']}/snapshot").json()
+    assert snapshot["project"]["config_snapshot"] == legacy
+    assert app.state.store.project(created["id"])["config_snapshot"] == legacy
+
+
+def test_new_project_snapshot_records_current_prompt_version(tmp_path):
+    c, app = client(tmp_path)
+    response = c.post("/api/research", json={"title": "Prompt metadata", "topic": "Current prompts",
+        "client_request_id": "prompt-version", "mode": "demo"})
+    assert response.status_code == 201, response.text
+    project = response.json()
+    assert project["config_snapshot"]["prompt_version"] == PROMPT_VERSION
+    assert app.state.store.project(project["id"])["config_snapshot"]["prompt_version"] == PROMPT_VERSION
+
+
+@pytest.mark.parametrize("profile", [None, "retired-profile"])
+def test_pre_upgrade_create_retry_preserves_idempotency(tmp_path, profile):
+    c, app = client(tmp_path)
+    body = {"title": "Legacy retry", "topic": "Frozen config", "mode": "demo",
+        "client_request_id": "pre-upgrade-create", "workspace_path": str(tmp_path) + "/.", "team": {"n": 3}}
+    if profile is not None:
+        body["resource_profile_id"] = profile
+    created = c.post("/api/research", json=body).json()
+    # Before the cleanup, Pydantic inserted these defaults before hashing the
+    # request, and workspace/team normalization happened only after hashing.
+    old_request = {"description": "", "provider_config_id": "deepseek-default",
+        "resource_profile_id": "local-default", **body}
+    old_hash = hashlib.sha256(json.dumps(old_request, ensure_ascii=False, sort_keys=True,
+        separators=(",", ":")).encode()).hexdigest()
+    legacy_snapshot = {**created["config_snapshot"],
+        "resource_profile_id": old_request["resource_profile_id"], "prompt_version": "2.1"}
+    app.state.store.update_project(created["id"], request_hash=old_hash, config_snapshot=legacy_snapshot)
+    retried = c.post("/api/research", json=body)
+    assert retried.status_code == 201, retried.text
+    assert retried.json()["id"] == created["id"]
+    assert retried.json()["config_snapshot"] == legacy_snapshot
+    current_body = {key: value for key, value in body.items() if key != "resource_profile_id"}
+    assert c.post("/api/research", json=current_body).json()["id"] == created["id"]
+    changed = c.post("/api/research", json={**body, "topic": "Different research"})
+    assert changed.status_code == 409
+    assert app.state.store.project(created["id"])["request_hash"] == old_hash
+    assert len(app.state.store.projects()) == 1
 
 
 def test_delete_restore_records_preserves_history_and_rejects_running_project(tmp_path):

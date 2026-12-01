@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -9,17 +10,17 @@ from backend.graphs.tasks import PaperGraph, TaskSuspended, current_task
 from backend.graphs.decomposition import merge_parts, fragment_contract
 from backend.persistence.store import Store
 from backend.runtime.control import ControlSupervisor
-from packages.contracts.research import MessageReply, ExperimentSpec, Implementation, BossDecision, digest
+from packages.contracts.research import MessageReply, ExperimentSpec, Implementation, BossDecision, GodDecision, digest
 
 
 def split_plan(schema=MessageReply):
     return {"target_schema_hash": digest(schema.model_json_schema()), "parts": [
-        {"part_id": name, "target_role": "boss", "instructions": "write " + name, "input_refs": [],
+        {"part_id": name, "instructions": "write " + name,
          "output_schema": {"type": "object", "properties": {"sections": {"type": "object", "properties": {name: {"type": "string"}},
              "required": [name], "additionalProperties": False}}, "required": ["sections"], "additionalProperties": False},
          "allowed_write_paths": ["/sections/" + name], "depends_on": []} for name in ("first", "second")],
         "merge_plan": {"strategy": "markdown_sections", "order": ["first", "second"], "base_output": {}},
-        "invariants": {}, "acceptance_checks": ["both sections and original MessageReply"]}
+        "invariants": {}}
 
 
 async def recover_truncated_parent(engine, research_id, task_id, instruction):
@@ -30,6 +31,79 @@ async def recover_truncated_parent(engine, research_id, task_id, instruction):
             task_id, "reply", MessageReply, {"instruction": instruction},
             reason_code="model_output_truncated", diagnostic={"code": "model_output_truncated",
                 "message": "Recorded incomplete parent response requires decomposition"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy, already_applied", [(False, False), (True, False), (True, True)])
+async def test_revision_handoff_resumes_minimal_and_saved_legacy_constraints(tmp_path, legacy, already_applied):
+    store = Store(tmp_path)
+    project = store.start_project(store.create_project({"client_request_id": "revision",
+        "topic": "revision", "mode": "demo"})["id"])
+    rid = project["id"]
+    control = ControlSupervisor(tmp_path / "control")
+    control.register_project(rid, project["deadline_at"])
+    context = {"instruction": "Complete the source-backed report."}
+    sections = {"role": "boss", "original_context": context}
+    timestamp = datetime.now(timezone.utc)
+    request = {"arbitration_id": "saved-revision", "research_id": rid, "source_task_id": "logical",
+        "scope_kind": "turn_output", "scope_id": "report", "origin_node": "engine.validate_output",
+        "reason_code": "invalid_output", "failure_fingerprint": digest(sections), "scope_revision": "original",
+        "direction_epoch": 1, "control_generation": project["control_generation"], "snapshot_id": "saved-snapshot",
+        "snapshot_hash": digest(sections), "target_schema_name": "MessageReply",
+        "target_schema_hash": digest(MessageReply.model_json_schema()), "allowed_actions": ["request_revision"],
+        "resume_point": "engine.validate_output", "provider_config_id": project["provider_config_id"],
+        "credential_version": 0, "model": "fixture", "recovery_chain_id": "revision-chain",
+        "created_at": timestamp.isoformat(), "judge_deadline_at": (timestamp + timedelta(minutes=10)).isoformat(),
+        "expires_at": project["deadline_at"]}
+    request = store.create_arbitration(request, {"sections": sections, "snapshot_hash": digest(sections)})
+    claim = store.claim_arbitration(request["id"], "fixture")
+    store.transition_arbitration(request["id"], "running", owner="fixture", lease_epoch=claim["lease_epoch"])
+    decision = {"arbitration_id": request["id"], "snapshot_hash": request["snapshot_hash"],
+        "action": "request_revision", "target_role": "boss", "instructions": "Complete the report.",
+        "content_markdown": "Revise the report.", "rationale": "The report is incomplete.",
+        "evidence_refs": [], "limitations": []}
+    if legacy:
+        decision.update(allowed_changes=["Only revise report prose."],
+            acceptance_checks=["Preserve every original source citation."], unresolved_issue_ids=[])
+        # An immutable historical decision must retain its old serialized
+        # representation and hash, including an already applied effect.
+        decision_id = request["id"] + ":decision"
+        store.put("arbitration_decision", decision_id, {"decision": decision,
+            "decision_hash": digest(decision)}, rid)
+        request = store.transition_arbitration(request["id"], "decided", owner="fixture",
+            lease_epoch=claim["lease_epoch"], decision_id=decision_id, decision_hash=digest(decision))
+    else:
+        request = store.decide_arbitration(request["id"], GodDecision.model_validate(decision).model_dump(),
+            owner="fixture", lease_epoch=claim["lease_epoch"])
+    try:
+        async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "cp.sqlite")) as saver:
+            engine = ResearchEngine(store, control, None, None, saver)
+            try:
+                if already_applied:
+                    await engine.arbitration.apply(request["id"], decision, effect_kind="request_revision")
+                    request = store.get("arbitration_request", request["id"])
+                async def produce(**args):
+                    assert args["role"] == "boss" and args["agent_id"] == "boss/member-01"
+                    assert args["schema"] is MessageReply
+                    return {"content_markdown": args["context"]["instruction"]}
+                engine.demo._produce_turn = produce
+                result = await engine.recover_action(request, engine.arbitration._decision(request),
+                    schema=MessageReply, context=context, agent_id="boss/member-01", role="boss",
+                    task_id="logical", turn_id="reply")
+                assert "Complete the report." in result["content_markdown"]
+                if legacy:
+                    assert "Only revise report prose." in result["content_markdown"]
+                    assert "Preserve every original source citation." in result["content_markdown"]
+                    assert store.get("arbitration_decision", request["decision_id"])["decision"] == decision
+                revision = store.get("recovery_revision", request["id"])
+                assert revision["instructions"] == result["content_markdown"]
+                assert revision["status"] == "fulfilled" and revision["role"] == "boss"
+                assert "allowed_changes" not in revision and "acceptance_checks" not in revision
+                assert len(store.list("arbitration_effect", rid)) == 1
+            finally:
+                await engine.close()
+    finally:
+        control.close()
 
 
 def test_god_prompt_preserves_candidates_and_exposes_complete_pagination_manifest():
@@ -48,24 +122,20 @@ def test_god_prompt_preserves_candidates_and_exposes_complete_pagination_manifes
     assert len(sections["diagnostic"]["source_output"]) == 50000
 
 
-@pytest.mark.parametrize("failure", ["fixed", "path", "entrypoint", "case_collision"])
+@pytest.mark.parametrize("failure", ["path", "entrypoint", "case_collision"])
 def test_god_implementation_repair_cannot_bypass_original_business_constraints(failure):
     engine = object.__new__(ResearchEngine)
     spec = ExperimentSpec(spec_id="s", version=1, question="q", hypothesis="h", fixed={"seed": 42},
         baseline="b", data={}, metrics=["mse"], design={}, monitoring={}, completion_criteria="done", deadline_at="2030-01-01T00:00:00Z")
     output = Implementation(content_markdown="code", spec_hash=digest(spec.model_dump()), files={"main.py": "pass"},
-        entrypoint="main.py", actual_config=spec.fixed).model_dump()
-    if failure == "fixed":
-        output["actual_config"] = {"seed": 4}
-    elif failure == "hash":
-        output["spec_hash"] = "wrong"
-    elif failure == "path":
+        entrypoint="main.py").model_dump()
+    if failure == "path":
         output["files"] = {"../main.py": "pass"}
     elif failure == "entrypoint":
         output["entrypoint"] = "absent.py"
     else:
         output["files"]["MAIN.py"] = "different"
-    # Existing normal implementation flow can still return a plan-revision request.
+    # File ownership is checked before repaired source is accepted.
     assert engine.validate_output("r", "implementation", Implementation, output, {"spec": spec.model_dump()}) == output
     with pytest.raises(ValueError):
         engine.validate_recovery_output("r", "implementation", Implementation, output, {"spec": spec.model_dump()})
@@ -85,7 +155,8 @@ def test_fragment_validation_and_deterministic_merge():
 
 
 @pytest.mark.asyncio
-async def test_truncated_parent_interrupts_and_children_resume_without_worker_slot(tmp_path):
+@pytest.mark.parametrize("legacy_plan", [False, True])
+async def test_truncated_parent_interrupts_and_children_resume_without_worker_slot(tmp_path, legacy_plan):
     store = Store(tmp_path)
     p = store.start_project(store.create_project({"client_request_id": "split", "topic": "split", "mode": "demo"})["id"])
     control = ControlSupervisor(tmp_path / "control")
@@ -93,6 +164,17 @@ async def test_truncated_parent_interrupts_and_children_resume_without_worker_sl
     try:
         async with AsyncSqliteSaver.from_conn_string(str(tmp_path / "cp.sqlite")) as saver:
             engine = ResearchEngine(store, control, None, None, saver)
+            validate_plan = engine.decompositions.validate_plan
+            if legacy_plan:
+                # Recreate a pre-upgrade persisted plan, including the token
+                # generated from its old fields, before switching to new code.
+                def historical_plan(*args, **kwargs):
+                    plan = validate_plan(*args, **kwargs)
+                    plan["acceptance_checks"] = ["both sections and original MessageReply"]
+                    for part in plan["parts"]:
+                        part.update(target_role="boss", input_refs=[])
+                    return plan
+                engine.decompositions.validate_plan = historical_plan
             calls = []
             async def produce(**args):
                 calls.append((args["role"], args["schema"].__name__, args["turn_id"]))
@@ -101,7 +183,7 @@ async def test_truncated_parent_interrupts_and_children_resume_without_worker_sl
                     req = args["context"]["arbitration_request"]
                     return {"arbitration_id": req["id"], "snapshot_hash": req["snapshot_hash"],
                         "action": "decompose_task", "content_markdown": "split into two parts", "rationale": "bounded output",
-                        "evidence_refs": [], "limitations": [], "unresolved_issue_ids": [], "plan": split_plan()}
+                        "evidence_refs": [], "limitations": [], "plan": split_plan()}
                 path = args["context"]["owned_output_paths"][0].rsplit("/", 1)[-1]
                 return {"sections": {path: path.upper()}}
             engine.demo._produce_turn = produce
@@ -115,6 +197,11 @@ async def test_truncated_parent_interrupts_and_children_resume_without_worker_sl
                     await parent_graph.run(task)
             finally:
                 current_task.reset(token)
+            engine.decompositions.validate_plan = validate_plan
+            if legacy_plan:
+                for child in store.list("decomposition_part", p["id"]):
+                    store.patch("decomposition_part", child["id"],
+                        part={**child["part"], "target_role": "implementation"})
             store.patch("task", task["id"], status="waiting_recovery", resume_token=suspended.value.resume_token)
             # A single execution slot is sufficient: the parent has returned.
             for child in store.pending_tasks():
@@ -132,6 +219,7 @@ async def test_truncated_parent_interrupts_and_children_resume_without_worker_sl
             assert result == {"content_markdown": "FIRST\n\nSECOND"}
             assert sum(role == "god" for role, _, _ in calls) == 1
             assert sum(schema == "RecoveryFragment" for _, schema, _ in calls) == 2
+            assert all(role == "boss" for role, schema, _ in calls if schema == "RecoveryFragment")
             before = len(store.list("recovery_resume_outbox"))
             await engine.decompositions.dispatch(p["id"])
             assert len(store.list("recovery_resume_outbox")) == before == 1
@@ -225,8 +313,12 @@ async def test_consecutive_recovery_waits_keep_interrupt_order_across_restarts(t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replace_failed_plan", [False, True])
-async def test_real_worker_capacity_one_runs_children_while_parent_waits(tmp_path, monkeypatch, replace_failed_plan):
+@pytest.mark.parametrize("replace_failed_plan, legacy_parts, changed_identity", [
+    (False, False, None), (True, False, None), (True, True, None),
+    (True, True, "role"), (True, True, "agent_id"),
+])
+async def test_real_worker_capacity_one_runs_children_while_parent_waits(
+        tmp_path, monkeypatch, replace_failed_plan, legacy_parts, changed_identity):
     import backend.graphs.engine as engine_module
     import backend.runtime.control as control_module
     import backend.runtime.runner as runner_module
@@ -259,6 +351,14 @@ async def test_real_worker_capacity_one_runs_children_while_parent_waits(tmp_pat
             if part == "first":
                 generations["first"] += 1
             if replace_failed_plan and part == "second" and "recovered" not in args["context"]["instruction"]:
+                if legacy_parts:
+                    for child in store.list("decomposition_part", p["id"]):
+                        if child["part"]["part_id"] == "first":
+                            store.patch("decomposition_part", child["id"],
+                                part={**child["part"], "target_role": "boss", "input_refs": []})
+                            if changed_identity:
+                                other = "implementation" if changed_identity == "role" else "boss/member-02"
+                                store.patch("decomposition_plan", child["plan_id"], **{changed_identity: other})
                 raise RuntimeBlocked("recovery_child_output_invalid", "Fixture child failed acceptance; replace its plan")
             await asyncio.sleep(0.05)
             return {"sections": {part: part.upper()}}
@@ -275,11 +375,11 @@ async def test_real_worker_capacity_one_runs_children_while_parent_waits(tmp_pat
                 await asyncio.sleep(0.05)
         assert store.get("task", root["id"])["result"] == {"content_markdown": "FIRST\n\nSECOND"}
         children = [t for t in store.list("task", p["id"]) if t["kind"] == "decomposition_part"]
-        assert len(children) == (3 if replace_failed_plan else 2)
-        assert sum(t["status"] == "completed" for t in children) == 2
+        assert len(children) == (4 if changed_identity else 3 if replace_failed_plan else 2)
+        assert sum(t["status"] == "completed" for t in children) == (3 if changed_identity else 2)
         assert any(e["type"] == "task.suspended" for e in store.events(p["id"]))
         assert len(store.list("arbitration_request", p["id"])) == (2 if replace_failed_plan else 1)
-        assert generations["first"] == 1
+        assert generations["first"] == (2 if changed_identity else 1)
         if replace_failed_plan:
             chains = store.list("recovery_chain", p["id"])
             assert len(chains) == 1 and chains[0]["rounds"] == 2 and chains[0]["status"] == "fulfilled"

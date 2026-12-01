@@ -189,11 +189,11 @@ def test_resume_outbox_wakes_matching_parent_once(records):
 
 def plan(parts):
     return {"target_schema_hash": "hash", "parts": parts,
-        "merge_plan": {"strategy": "json_fields", "order": [p["part_id"] for p in parts]}, "acceptance_checks": ["original schema"]}
+        "merge_plan": {"strategy": "json_fields", "order": [p["part_id"] for p in parts]}}
 
 
 def part(identity, depends=(), path=None):
-    return {"part_id": identity, "target_role": "paper", "instructions": "Write evidence-backed section",
+    return {"part_id": identity, "instructions": "Write evidence-backed section",
         "output_schema": {"type": "object"}, "allowed_write_paths": [path or f"/section_{identity}"], "depends_on": list(depends)}
 
 

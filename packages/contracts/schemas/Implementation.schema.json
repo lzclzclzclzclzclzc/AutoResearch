@@ -29,19 +29,6 @@
       "title": "Arguments",
       "type": "array"
     },
-    "actual_config": {
-      "anyOf": [
-        {
-          "additionalProperties": true,
-          "type": "object"
-        },
-        {
-          "type": "null"
-        }
-      ],
-      "default": null,
-      "title": "Actual Config"
-    },
     "cpu_cores": {
       "default": 1,
       "minimum": 1,
@@ -65,13 +52,6 @@
       "minimum": 1,
       "title": "Estimated Seconds",
       "type": "integer"
-    },
-    "dependencies": {
-      "items": {
-        "type": "string"
-      },
-      "title": "Dependencies",
-      "type": "array"
     }
   },
   "required": [

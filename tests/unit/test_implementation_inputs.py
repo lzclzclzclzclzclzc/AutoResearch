@@ -9,8 +9,8 @@ from packages.contracts.research import ExperimentSpec
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("config_repair", [False, True])
-async def test_implementation_and_repairs_use_the_same_input_binding(tmp_path, config_repair):
+@pytest.mark.parametrize("legacy_config_echo", [False, True])
+async def test_implementation_and_repairs_use_the_same_input_binding(tmp_path, legacy_config_echo):
     selected = tmp_path / "selected inputs"
     replacement = tmp_path / "different inputs"
     selected.mkdir()
@@ -33,14 +33,17 @@ async def test_implementation_and_repairs_use_the_same_input_binding(tmp_path, c
         contexts.append(context)
         # Even a settings change during generation cannot retarget a repair.
         store.update_project(rid, workspace_path=str(replacement))
-        return {"files": {"main.py": "print('fixture')"}, "entrypoint": "main.py",
-            "actual_config": {"seed": 9 if config_repair and len(contexts) == 1 else 1}}
+        output = {"files": {"main.py": "print('fixture')"}, "entrypoint": "main.py"}
+        if legacy_config_echo:
+            output["actual_config"] = {"seed": 9 if len(contexts) == 1 else 1}
+        return output
     engine.line_open, engine.turn = line_open, author
     state = {"research_id": project["id"], "line_id": "line-01", "spec_id": "spec",
         "direction_epoch": 1, "revision": 1, "task_id": "task", "cycle_id": "cycle"}
     first = await engine.implement(state)
     repaired = await engine.implement({**state, "code_attempt": 2})
-    assert len(contexts) == (3 if config_repair else 2)
+    assert len(contexts) == 2
+    assert not store.list("implementation_config_repair", project["id"])
     for context in contexts:
         assert context["runtime_paths"]["input_dir"] == str(selected.resolve())
         assert context["runtime_paths"]["input_env"] == "AUTORESEARCH_INPUT_DIR"

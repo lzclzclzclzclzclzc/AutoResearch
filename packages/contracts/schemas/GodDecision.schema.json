@@ -35,13 +35,6 @@
           "title": "Limitations",
           "type": "array"
         },
-        "unresolved_issue_ids": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Unresolved Issue Ids",
-          "type": "array"
-        },
         "action": {
           "const": "decompose_task",
           "title": "Action",
@@ -69,21 +62,10 @@
           "title": "Part Id",
           "type": "string"
         },
-        "target_role": {
-          "title": "Target Role",
-          "type": "string"
-        },
         "instructions": {
           "minLength": 1,
           "title": "Instructions",
           "type": "string"
-        },
-        "input_refs": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Input Refs",
-          "type": "array"
         },
         "output_schema": {
           "additionalProperties": true,
@@ -108,7 +90,6 @@
       },
       "required": [
         "part_id",
-        "target_role",
         "instructions",
         "output_schema",
         "allowed_write_paths"
@@ -138,21 +119,12 @@
           "additionalProperties": true,
           "title": "Invariants",
           "type": "object"
-        },
-        "acceptance_checks": {
-          "items": {
-            "type": "string"
-          },
-          "minItems": 1,
-          "title": "Acceptance Checks",
-          "type": "array"
         }
       },
       "required": [
         "target_schema_hash",
         "parts",
-        "merge_plan",
-        "acceptance_checks"
+        "merge_plan"
       ],
       "title": "DecompositionPlan",
       "type": "object"
@@ -189,13 +161,6 @@
             "type": "string"
           },
           "title": "Limitations",
-          "type": "array"
-        },
-        "unresolved_issue_ids": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Unresolved Issue Ids",
           "type": "array"
         },
         "action": {
@@ -300,13 +265,6 @@
           "title": "Limitations",
           "type": "array"
         },
-        "unresolved_issue_ids": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Unresolved Issue Ids",
-          "type": "array"
-        },
         "action": {
           "const": "needs_external_input",
           "title": "Action",
@@ -385,13 +343,6 @@
           "title": "Limitations",
           "type": "array"
         },
-        "unresolved_issue_ids": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Unresolved Issue Ids",
-          "type": "array"
-        },
         "action": {
           "const": "repair_output",
           "title": "Action",
@@ -405,13 +356,6 @@
           "additionalProperties": true,
           "title": "Output",
           "type": "object"
-        },
-        "source_fields": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Source Fields",
-          "type": "array"
         }
       },
       "required": [
@@ -458,13 +402,6 @@
             "type": "string"
           },
           "title": "Limitations",
-          "type": "array"
-        },
-        "unresolved_issue_ids": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Unresolved Issue Ids",
           "type": "array"
         },
         "action": {
@@ -560,13 +497,6 @@
           "title": "Limitations",
           "type": "array"
         },
-        "unresolved_issue_ids": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Unresolved Issue Ids",
-          "type": "array"
-        },
         "action": {
           "const": "request_revision",
           "title": "Action",
@@ -580,22 +510,6 @@
           "minLength": 1,
           "title": "Instructions",
           "type": "string"
-        },
-        "allowed_changes": {
-          "items": {
-            "type": "string"
-          },
-          "minItems": 1,
-          "title": "Allowed Changes",
-          "type": "array"
-        },
-        "acceptance_checks": {
-          "items": {
-            "type": "string"
-          },
-          "minItems": 1,
-          "title": "Acceptance Checks",
-          "type": "array"
         }
       },
       "required": [
@@ -605,9 +519,7 @@
         "rationale",
         "action",
         "target_role",
-        "instructions",
-        "allowed_changes",
-        "acceptance_checks"
+        "instructions"
       ],
       "title": "RequestRevisionDecision",
       "type": "object"
@@ -644,13 +556,6 @@
             "type": "string"
           },
           "title": "Limitations",
-          "type": "array"
-        },
-        "unresolved_issue_ids": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Unresolved Issue Ids",
           "type": "array"
         },
         "action": {
