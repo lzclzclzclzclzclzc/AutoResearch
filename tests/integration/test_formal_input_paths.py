@@ -141,6 +141,19 @@ async def test_input_binding_survives_setting_change_code_repair_and_experiment_
 
 
 @pytest.mark.asyncio
+async def test_missing_configured_root_blocks_new_run_before_admission(runtime, tmp_path):
+    scene = runtime
+    await implement(scene)
+    scene.selected.rename(tmp_path / "moved-input")
+    scene.state.update(await scene.engine.organize(scene.state))
+    with pytest.raises(RuntimeBlocked) as error:
+        await scene.engine.run_experiment(scene.state)
+    assert error.value.code == "research_input_unavailable"
+    assert not scene.runner.status()["runs"]
+    assert not scene.store.list("experiment_run", scene.state["research_id"])
+
+
+@pytest.mark.asyncio
 async def test_completed_attempt_rejoins_after_input_is_moved(runtime, tmp_path):
     scene = runtime
     await implement(scene)

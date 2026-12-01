@@ -1325,6 +1325,9 @@ class ResearchEngine:
         input_dir = (prior.get("input_dir") if prior.get("cwd") else impl["input_dir"] if "input_dir" in impl
             else self.formal_input_paths(state)["input_dir"])
         if not prior.get("cwd"):
+            if input_dir and not Path(input_dir).is_dir():
+                raise RuntimeBlocked("research_input_unavailable",
+                    f"本实验绑定的数据目录不存在或无法访问：{input_dir}。请恢复该目录；尚未启动正式实验。")
             workspace.mkdir(parents=True, exist_ok=True)
             for relative, source in impl["files"].items():
                 target = (workspace / relative).resolve()
