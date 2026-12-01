@@ -141,7 +141,7 @@ def test_resource_limits_are_per_project_and_impossible_requests_return(tmp_path
 
 def test_output_metadata_is_optional_and_concurrency_has_no_arbitrary_ceiling(tmp_path):
     from apps.api.main import Team, Research
-    assert Implementation.model_validate({'files': {'main': 'pass'}, 'entrypoint': 'main', 'extra_note': 'allowed'}).actual_config is None
+    assert Implementation.model_validate({'files': {'main': 'pass'}, 'entrypoint': 'main', 'extra_note': 'allowed'}).entrypoint == 'main'
     assert Team(model_concurrency=1000).model_concurrency == 1000
     assert Research(title='test', topic='test', model_concurrency=1000).model_concurrency == 1000
     assert DshRuntimeAdapter(Store(tmp_path), None, None).semaphore is None

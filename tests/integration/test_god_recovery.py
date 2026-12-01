@@ -48,24 +48,20 @@ def test_god_prompt_preserves_candidates_and_exposes_complete_pagination_manifes
     assert len(sections["diagnostic"]["source_output"]) == 50000
 
 
-@pytest.mark.parametrize("failure", ["fixed", "path", "entrypoint", "case_collision"])
+@pytest.mark.parametrize("failure", ["path", "entrypoint", "case_collision"])
 def test_god_implementation_repair_cannot_bypass_original_business_constraints(failure):
     engine = object.__new__(ResearchEngine)
     spec = ExperimentSpec(spec_id="s", version=1, question="q", hypothesis="h", fixed={"seed": 42},
         baseline="b", data={}, metrics=["mse"], design={}, monitoring={}, completion_criteria="done", deadline_at="2030-01-01T00:00:00Z")
     output = Implementation(content_markdown="code", spec_hash=digest(spec.model_dump()), files={"main.py": "pass"},
-        entrypoint="main.py", actual_config=spec.fixed).model_dump()
-    if failure == "fixed":
-        output["actual_config"] = {"seed": 4}
-    elif failure == "hash":
-        output["spec_hash"] = "wrong"
-    elif failure == "path":
+        entrypoint="main.py").model_dump()
+    if failure == "path":
         output["files"] = {"../main.py": "pass"}
     elif failure == "entrypoint":
         output["entrypoint"] = "absent.py"
     else:
         output["files"]["MAIN.py"] = "different"
-    # Existing normal implementation flow can still return a plan-revision request.
+    # File ownership is checked before repaired source is accepted.
     assert engine.validate_output("r", "implementation", Implementation, output, {"spec": spec.model_dump()}) == output
     with pytest.raises(ValueError):
         engine.validate_recovery_output("r", "implementation", Implementation, output, {"spec": spec.model_dump()})

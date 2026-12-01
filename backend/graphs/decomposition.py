@@ -192,7 +192,7 @@ class DecompositionService:
         base = plan["merge_plan"]["base_output"]
         frozen = {k: original[k] for k in ("spec_id", "spec_version", "deadline_at", "spec_hash") if k in original}
         if "spec" in original:
-            frozen.update(spec_hash=digest(original["spec"]), actual_config=original["spec"].get("fixed"))
+            frozen.update(spec_hash=digest(original["spec"]))
         for key, value in frozen.items():
             target_key = "version" if key == "spec_version" else key
             if target_key in base and base[target_key] != value:

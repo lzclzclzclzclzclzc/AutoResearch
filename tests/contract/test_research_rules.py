@@ -3,7 +3,7 @@ from copy import deepcopy
 import pytest
 from pydantic import ValidationError
 
-from packages.contracts.research import ExperimentSpec, Implementation, Vote, assert_spec_unchanged, digest, majority, validate_vote
+from packages.contracts.research import ExperimentSpec, Vote, digest, majority, validate_vote
 
 
 def spec():
@@ -40,15 +40,6 @@ def test_unresolved_blocker_and_unmapped_disagreement_cannot_freeze():
         value["issues"] = [{"issue_id": "i", "category": category, "description": "missing evidence"}]
         with pytest.raises(ValidationError):
             ExperimentSpec.model_validate(value)
-
-
-def test_implementation_cannot_silently_change_scientific_configuration():
-    plan = spec()
-    implementation = Implementation(content_markdown="code", spec_hash=digest(plan.model_dump()), files={"a.py": "pass"}, entrypoint="a.py", actual_config=plan.fixed)
-    assert_spec_unchanged(plan, implementation)
-    implementation.actual_config = {"seed": 42, "epochs": 5}
-    with pytest.raises(ValueError, match="spec_revision_required"):
-        assert_spec_unchanged(plan, implementation)
 
 
 def test_direction_context_and_attempt_keys_are_project_scoped():

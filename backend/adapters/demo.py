@@ -153,7 +153,7 @@ class DemoRuntimeAdapter:
             value = {"spec_id": context["spec_id"], "version": context["spec_version"], "question": "演示：CPU 梯度下降拟合合成线性数据", "hypothesis": "在固定数据上 120 步梯度下降可降低均方误差", "fixed": {"seed": 42, "samples": 200, "epochs": 120, "learning_rate": 0.08}, "allowed_adjustments": {"paths": "line workspace only"}, "baseline": "零预测器", "data": {"source": "synthetic", "generator": "y=2*x+1+Gaussian(0,0.02)", "seed": 42}, "metrics": ["mse"], "design": {"comparison": "zero predictor vs fixed gradient descent", "repetitions": 1, "scope": "workflow demonstration only"}, "monitoring": {"signals": ["process_exit", "stdout_progress", "mse"], "window_epochs": 10}, "completion_criteria": "完成 120 个固定训练步并写出 metrics.json", "early_stop_rules": [{"signal": "nonfinite_mse", "action": "stop_and_package"}], "issues": [], "deadline_at": context["deadline_at"]}
         elif name == "Implementation":
             spec = context["spec"]
-            value = {"content_markdown": content, "spec_hash": digest(spec), "files": {"experiment.py": DEMO_CODE}, "entrypoint": "experiment.py", "arguments": [], "actual_config": spec["fixed"], "cpu_cores": 1, "memory_mb": 128, "gpu_count": 0, "estimated_seconds": 10}
+            value = {"content_markdown": content, "spec_hash": digest(spec), "files": {"experiment.py": DEMO_CODE}, "entrypoint": "experiment.py", "arguments": [], "cpu_cores": 1, "memory_mb": 128, "gpu_count": 0, "estimated_seconds": 10}
         elif name in {"Verification", "LegacyVerification"}:
             metrics = context["submission"].get("metrics", {})
             ok = context["submission"].get("run", {}).get("state") in {"completed", "succeeded"} and all(metrics.get(k) == v for k, v in {"seed": 42, "samples": 200, "epochs": 120}.items())

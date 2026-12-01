@@ -318,7 +318,6 @@ class Implementation(Contract):
     files: dict[str, str]
     entrypoint: str
     arguments: list[str] = Field(default_factory=list)
-    actual_config: dict[str, Any] | None = None
     cpu_cores: int = Field(default=1, ge=1)
     memory_mb: int = Field(default=256, ge=64)
     gpu_count: int = Field(default=0, ge=0)
@@ -584,17 +583,6 @@ class GodDecision(RootModel[Annotated[SelectCandidateDecision | RepairOutputDeci
         Field(discriminator="action")]]):
     """The serialized representation is the flat, discriminated action object."""
     pass
-
-
-def assert_spec_unchanged(spec: ExperimentSpec, implementation: Implementation) -> None:
-    if implementation.actual_config is not None and implementation.actual_config != spec.fixed:
-        actual = implementation.actual_config
-        added = sorted(set(actual) - set(spec.fixed))
-        missing = sorted(set(spec.fixed) - set(actual))
-        changed = sorted(k for k in set(actual) & set(spec.fixed) if actual[k] != spec.fixed[k])
-        raise ValueError("spec_revision_required: actual scientific configuration differs from frozen fixed fields; "
-            f"unexpected keys={added[:20]!r}; missing keys={missing[:20]!r}; changed keys={changed[:20]!r}. "
-            "Return actual_config exactly as spec.fixed and keep the source code consistent with it.")
 
 
 def validate_vote(vote: dict, voter_id: str, members: list[str], candidates: set[str]) -> None:

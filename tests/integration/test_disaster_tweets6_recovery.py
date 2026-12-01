@@ -1,5 +1,6 @@
 """Regressions for protocol failures, critic repair routing and configuration echoes."""
 import copy
+from pathlib import Path
 
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
@@ -10,7 +11,7 @@ from backend.graphs.tasks import current_task
 from backend.persistence.store import Store
 from backend.runtime.control import ControlSupervisor
 from backend.runtime.recovery import legacy_failure, recover_infrastructure_tasks
-from packages.contracts.research import ExperimentSpec, MessageReply
+from packages.contracts.research import ExperimentSpec, MessageReply, digest
 
 
 @pytest.fixture
@@ -178,8 +179,7 @@ async def test_critic_deadlock_routes_to_exploration_then_rechecks_original_issu
     assert len([c for c in calls if c[0] == "exploration" and c[1] == "Proposal"]) == 3
 
 
-@pytest.mark.parametrize("corrected", [True, False])
-async def test_implementation_gets_one_configuration_correction_before_design_revision(scene, corrected):
+async def test_implementation_uses_frozen_plan_without_configuration_echo_repair(scene):
     store, p, engine = scene
     state = line_state(store, p)
     spec = ExperimentSpec(spec_id="spec", version=1, question="q", hypothesis="h", fixed={"seed": 42, "methods": "word"},
@@ -191,20 +191,51 @@ async def test_implementation_gets_one_configuration_correction_before_design_re
         calls.append(args["turn_id"])
         assert args["context"]["spec"]["fixed"] == spec.fixed
         output = await original(**args)
-        if len(calls) == 1 or not corrected:
-            output["actual_config"] = {**copy.deepcopy(spec.fixed), "methods": "char", "data": {}}
+        # Old clients may still send a declaration. It is neither runtime evidence
+        # nor a reason to reopen design; the immutable plan remains authoritative.
+        output["actual_config"] = {**copy.deepcopy(spec.fixed), "methods": "char", "data": {}}
         return output
     engine.demo._produce_turn = produce
     result = await engine.implement(state)
-    assert calls == ["code", "code:config-repair"]
-    repair = store.list("implementation_config_repair", p["id"])[0]
-    assert repair["original_output"]["actual_config"]["methods"] == "char"
-    assert "unexpected keys=['data']" in repair["reason"] and "changed keys=['methods']" in repair["reason"]
-    if corrected:
-        assert result["implementation_route"] == "organize" and repair["status"] == "corrected"
-        assert store.list("implementation", p["id"])[0]["actual_config"] == spec.fixed
-        assert not store.list("spec_revision_request", p["id"])
-    else:
-        assert result["implementation_route"] == "design" and repair["status"] == "requires_design_revision"
-        assert len(store.list("spec_revision_request", p["id"])) == 1
-        assert not store.list("implementation", p["id"])
+    assert calls == ["code"]
+    assert result["implementation_route"] == "organize"
+    implementation = store.list("implementation", p["id"])[0]
+    assert implementation["files"] and implementation["spec_id"] == "spec"
+    assert "actual_config" not in implementation
+    assert store.get("spec", "spec")["fixed"] == {"seed": 42, "methods": "word"}
+    assert not store.list("implementation_config_repair", p["id"])
+    assert not store.list("spec_revision_request", p["id"])
+
+
+@pytest.mark.parametrize("persisted", [False, True])
+@pytest.mark.parametrize("correction_turn", ["code:config-repair", "code:config-repair:repair",
+    "code:config-repair:repair-2", "code:config-repair:more-output:131072:2"])
+async def test_implementation_replay_preserves_completed_legacy_source_correction(scene, persisted, correction_turn):
+    store, project, engine = scene
+    state = line_state(store, project)
+    plan = ExperimentSpec(spec_id="spec", version=1, question="q", hypothesis="h", fixed={"seed": 42},
+        baseline="b", data={}, metrics=["f1"], design={}, monitoring={}, completion_criteria="done",
+        deadline_at=project["deadline_at"])
+    store.put("spec", "spec", plan.model_dump(), project["id"])
+    state["spec_id"] = "spec"
+    implementation_id = "spec:implementation-1"
+    agent_id = "line-01/implementation"
+    original = {"files": {"main.py": "print('original')"}, "entrypoint": "main.py"}
+    corrected = {**original, "files": {"main.py": "print('corrected')"}, "actual_config": {"seed": 42}}
+    store.put("implementation_config_repair", implementation_id + ":config-repair",
+        {"spec_id": "spec", "status": "corrected", "original_output": original}, project["id"])
+    for turn_id, output in [("code", original), (correction_turn, corrected)]:
+        key = "demo-" + digest([project["id"], agent_id, implementation_id, turn_id])
+        store.put("execution", key, {"agent_id": agent_id, "task_id": implementation_id,
+            "turn_id": turn_id, "status": "completed", "output": output}, project["id"])
+    if persisted:
+        workspace = store.data_dir / "legacy-source"
+        workspace.mkdir()
+        (workspace / "main.py").write_text(corrected["files"]["main.py"], encoding="utf-8")
+        store.put("implementation", implementation_id, {**corrected, "cwd": str(workspace)}, project["id"])
+    result = await engine.implement(state)
+    assert result["implementation_route"] == "organize"
+    saved = store.get("implementation", implementation_id)
+    assert saved["files"] == {"main.py": "print('corrected')"}
+    assert (Path(saved["cwd"]) / "main.py").read_text(encoding="utf-8") == "print('corrected')"
+    assert len(store.list("execution", project["id"])) == 2
