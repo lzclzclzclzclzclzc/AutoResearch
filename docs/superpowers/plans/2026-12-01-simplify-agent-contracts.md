@@ -72,3 +72,17 @@ Files owned by the parallel worker: `apps/api/main.py`, `apps/web/src/NewResearc
 - Obtain an independent diff review and resolve substantive findings.
 - Update README with current minimal output contracts and trust boundary.
 - Verify commit history, schema exports and remaining worktree state; report exact tests and commits.
+
+## Implementation record
+
+- `3a43a55`: narrative output contracts, prompts, Demo and minimal-response regressions. Relevant suite: 53 passed.
+- `b6cb5ea`: remove configuration echoes and their correction branch. Preserve replay of already completed legacy corrections, including schema-repair and truncation retry turns. Relevant suite: 53 passed; subsequent replay regressions: 9 passed.
+- `aa93bed`: remove the unused resource profile from the API, UI and new snapshots, while retaining old-request idempotency. Worker checks: 82 passed and frontend build passed. Independent API rerun: 41 passed.
+- Recovery cleanup: remove unused fields and merge revision requirements into instructions. Preserve original child identity, historical resume tokens, identity-scoped part reuse and raw saved finish-decision hashes. Focused regression suite: 64 passed.
+- Independent reviews found no remaining issues in the first three commits or the recovery cleanup above. A separate compatibility review reproduced old StageReport recovery failing because the output schema hash changed. The follow-up preserves exact historical failure/arbitration identities using verified snapshots and a manifest of the specific retired schema versions. Old split paths use the verified historical schema; final outputs still pass current contracts and business validation. Three real restart regressions (split, decided repair, decided revision) failed before the fix and passed afterward; independent re-review found no remaining issues.
+- Node regression suite: 34 passed across history, conversations, votes, God messages, streams, timeline and Watch Dog tooling.
+- Full Python regression suite: 770 passed (five dependency deprecation warnings). This run began before the schema-compatibility follow-up; the final patch is additionally covered by focused reruns recorded below. All 45 current model exports were compared with their saved JSON schemas and matched.
+- Final API, legacy implementation replay, minimal agent responses and current demo workflow rerun: 63 passed (three dependency warnings).
+- Recovery cleanup and schema-upgrade suite: 74 passed; after the final request/snapshot binding checks, the affected schema/arbitration subset passed all 29 tests. The additional legacy discussion/vote/evidence suite passed 50 tests.
+
+The complete scientific plan representation, discussion voting rules and stop-rule selection remain outside this first simplification batch.

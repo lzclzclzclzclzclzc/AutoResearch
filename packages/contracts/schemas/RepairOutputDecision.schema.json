@@ -33,13 +33,6 @@
       "title": "Limitations",
       "type": "array"
     },
-    "unresolved_issue_ids": {
-      "items": {
-        "type": "string"
-      },
-      "title": "Unresolved Issue Ids",
-      "type": "array"
-    },
     "action": {
       "const": "repair_output",
       "title": "Action",
@@ -53,13 +46,6 @@
       "additionalProperties": true,
       "title": "Output",
       "type": "object"
-    },
-    "source_fields": {
-      "items": {
-        "type": "string"
-      },
-      "title": "Source Fields",
-      "type": "array"
     }
   },
   "required": [

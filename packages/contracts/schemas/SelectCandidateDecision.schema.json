@@ -33,13 +33,6 @@
       "title": "Limitations",
       "type": "array"
     },
-    "unresolved_issue_ids": {
-      "items": {
-        "type": "string"
-      },
-      "title": "Unresolved Issue Ids",
-      "type": "array"
-    },
     "action": {
       "const": "select_candidate",
       "title": "Action",

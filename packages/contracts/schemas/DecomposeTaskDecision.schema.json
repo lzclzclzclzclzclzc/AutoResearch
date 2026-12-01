@@ -8,21 +8,10 @@
           "title": "Part Id",
           "type": "string"
         },
-        "target_role": {
-          "title": "Target Role",
-          "type": "string"
-        },
         "instructions": {
           "minLength": 1,
           "title": "Instructions",
           "type": "string"
-        },
-        "input_refs": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Input Refs",
-          "type": "array"
         },
         "output_schema": {
           "additionalProperties": true,
@@ -47,7 +36,6 @@
       },
       "required": [
         "part_id",
-        "target_role",
         "instructions",
         "output_schema",
         "allowed_write_paths"
@@ -77,21 +65,12 @@
           "additionalProperties": true,
           "title": "Invariants",
           "type": "object"
-        },
-        "acceptance_checks": {
-          "items": {
-            "type": "string"
-          },
-          "minItems": 1,
-          "title": "Acceptance Checks",
-          "type": "array"
         }
       },
       "required": [
         "target_schema_hash",
         "parts",
-        "merge_plan",
-        "acceptance_checks"
+        "merge_plan"
       ],
       "title": "DecompositionPlan",
       "type": "object"
@@ -161,13 +140,6 @@
         "type": "string"
       },
       "title": "Limitations",
-      "type": "array"
-    },
-    "unresolved_issue_ids": {
-      "items": {
-        "type": "string"
-      },
-      "title": "Unresolved Issue Ids",
       "type": "array"
     },
     "action": {

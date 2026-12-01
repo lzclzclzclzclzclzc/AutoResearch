@@ -31,3 +31,4 @@ exclude = ["apps.web*"]
 
 [tool.setuptools.package-data]
 packages = ["dsh-plugin-research/*.js", "dsh-plugin-research/*.json", "dsh-plugin-research/*.yml", "contracts/schemas/*.json"]
+"backend.graphs" = ["recovery_schema_versions.json"]

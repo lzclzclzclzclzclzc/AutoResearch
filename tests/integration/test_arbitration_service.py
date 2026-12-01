@@ -5,7 +5,7 @@ import pytest
 
 from backend.adapters.dsh import ResearchStopped, RuntimeBlocked
 from backend.graphs.arbitration import ArbitrationService
-from backend.persistence import Store
+from backend.persistence import Store, StoreError
 from packages.contracts.research import LegacyVerification as Verification, digest
 
 
@@ -354,7 +354,8 @@ async def test_restart_reuses_complete_god_response_before_decision_commit(fixtu
     assert after["judge_deadline_at"] == before["judge_deadline_at"]
 
 
-async def test_finish_scope_commits_god_effect_without_cancelling_its_own_request(fixture, monkeypatch):
+@pytest.mark.parametrize("legacy_record, tampered", [(False, False), (True, False), (True, True)])
+async def test_finish_scope_commits_god_effect_without_cancelling_its_own_request(fixture, monkeypatch, legacy_record, tampered):
     from backend.graphs.engine import ResearchEngine
     store, project = fixture
     class ConfirmingControl(Control):
@@ -371,8 +372,23 @@ async def test_finish_scope_commits_god_effect_without_cancelling_its_own_reques
         line_id="line-01", context={"role": "implementation", "spec": {}}, allowed_actions=["finish_scope"])
     decision = await service.resolve(**args)
     request = store.get("arbitration_request", decision["arbitration_id"])
+    if legacy_record:
+        decision = {**decision, "unresolved_issue_ids": []}
+        historical = {**decision, "unresolved_issue_ids": ["changed after saving"]} if tampered else decision
+        decision_id = request["id"] + ":legacy-decision"
+        store.put("arbitration_decision", decision_id, {"decision": historical,
+            "decision_hash": digest(decision)}, project["id"])
+        request = store.patch("arbitration_request", request["id"],
+            decision_id=decision_id, decision_hash=digest(decision))
     engine = ResearchEngine.__new__(ResearchEngine)
     engine.store, engine.control, engine.arbitration = store, fake.control, service
+    if tampered:
+        with pytest.raises(StoreError) as rejected:
+            await engine.recover_action(request, decision, context={}, role="implementation", line_id="line-01")
+        assert rejected.value.code == "arbitration_action_forbidden"
+        assert not store.list("arbitration_effect", project["id"])
+        assert not store.get("line", project["id"] + ":line-01").get("finish_requested")
+        return
     original_put = store._put
     def fail_scope_write(c, kind, identity, value, research_id=None):
         if kind == "line" and value.get("finish_requested"):

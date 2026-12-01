@@ -201,6 +201,11 @@ class ResearchEngine:
         failure_id = "turn-failure-" + digest([research_id, agent_id, original_values["task_id"], original_values["turn_id"],
             original_values["schema"].model_json_schema(), original_values["context"]])
         saved_failure = self.store.get("turn_failure", failure_id)
+        if saved_failure is None:
+            from backend.graphs.recovery_schema import saved_turn_failure
+            saved_failure = saved_turn_failure(self.store, research_id, agent_id, original_values["task_id"],
+                original_values["turn_id"], original_values["schema"], original_values["context"],
+                root.get("id") or original_values["task_id"])
         root = current_task.get() or {}
         marker = root.get("recovery_marker") or {}
         if marker.get("resume_point") == "engine.validate_output":
@@ -649,17 +654,19 @@ class ResearchEngine:
                 line_id=line_id, output_validator=output_validator, decision_source="god",
                 arbitration_id=request["id"], repaired_for_agent_id=agent_id, **options)
         if action == "request_revision":
+            from packages.contracts.research import RequestRevisionDecision
             if decision["target_role"] != role:
                 raise ValueError("An output revision must remain with its original role")
             await self.arbitration.apply(request["id"], decision, effect_kind="request_revision")
+            # Apply the saved representation first so historical effect hashes
+            # stay stable, then fold its legacy constraints into the handoff.
+            instructions = RequestRevisionDecision.model_validate(decision).instructions
             self.store.put("recovery_revision", request["id"], {"agent_id": agent_id, "role": role,
-                "source_task_id": task_id, "source_turn_id": turn_id, "instructions": decision["instructions"],
-                "allowed_changes": decision["allowed_changes"], "acceptance_checks": decision["acceptance_checks"],
+                "source_task_id": task_id, "source_turn_id": turn_id, "instructions": instructions,
                 "recovery_chain_id": request["recovery_chain_id"]}, request["research_id"])
             result = await self.turn(request["research_id"], agent_id, role, task_id,
                 turn_id + ":god-revision:" + request["id"], schema,
-                {**context, "instruction": decision["instructions"], "god_revision_of": request["id"],
-                    "allowed_changes": decision["allowed_changes"], "acceptance_checks": decision["acceptance_checks"]},
+                {**context, "instruction": instructions, "god_revision_of": request["id"]},
                 conversation_id=conversation_id, line_id=line_id, output_validator=output_validator,
                 recovery_chain_id=request["recovery_chain_id"], **options)
             self.store.patch("recovery_revision", request["id"], status="fulfilled", result_hash=digest(result))

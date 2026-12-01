@@ -1,0 +1,34 @@
+{
+  "properties": {
+    "title": {
+      "title": "Title",
+      "type": "string"
+    },
+    "content_markdown": {
+      "title": "Content Markdown",
+      "type": "string"
+    },
+    "evidence_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Evidence Ids",
+      "type": "array"
+    },
+    "limitations": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Limitations",
+      "type": "array"
+    }
+  },
+  "required": [
+    "title",
+    "content_markdown",
+    "evidence_ids",
+    "limitations"
+  ],
+  "title": "StageReport",
+  "type": "object"
+}

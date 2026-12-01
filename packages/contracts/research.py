@@ -451,9 +451,7 @@ class ArbitrationRequest(Contract):
 class DecompositionPart(Contract):
     model_config = ConfigDict(extra="ignore", strict=True)
     part_id: str = Field(min_length=1)
-    target_role: str
     instructions: str = Field(min_length=1)
-    input_refs: list[str] = Field(default_factory=list)
     output_schema: dict[str, Any]
     allowed_write_paths: list[str] = Field(min_length=1)
     depends_on: list[str] = Field(default_factory=list)
@@ -471,7 +469,6 @@ class DecompositionPlan(Contract):
     parts: list[DecompositionPart] = Field(min_length=1, max_length=8)
     merge_plan: MergePlan
     invariants: dict[str, Any] = Field(default_factory=dict)
-    acceptance_checks: list[str] = Field(min_length=1)
 
     @model_validator(mode="after")
     def bounded_dag(self):
@@ -498,8 +495,6 @@ class DecompositionPlan(Contract):
         for part in self.parts:
             if len(set(part.depends_on)) != len(part.depends_on):
                 raise ValueError("Repeated dependency")
-            if part.target_role not in {r.value for r in Role if r != Role.GOD}:
-                raise ValueError("Decomposition must use an existing research role")
             depth(part.part_id)
             for path in part.allowed_write_paths:
                 if not path.startswith("/") or ".." in path.split("/") or "\\" in path:
@@ -525,7 +520,6 @@ class GodDecisionBase(Contract):
     rationale: str = Field(min_length=1)
     evidence_refs: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
-    unresolved_issue_ids: list[str] = Field(default_factory=list)
 
 
 class SelectCandidateDecision(GodDecisionBase):
@@ -538,15 +532,28 @@ class RepairOutputDecision(GodDecisionBase):
     action: Literal["repair_output"]
     target_schema_hash: str
     output: dict[str, Any]
-    source_fields: list[str] = Field(default_factory=list)
 
 
 class RequestRevisionDecision(GodDecisionBase):
     action: Literal["request_revision"]
     target_role: str
     instructions: str = Field(min_length=1)
-    allowed_changes: list[str] = Field(min_length=1)
-    acceptance_checks: list[str] = Field(min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def retain_legacy_constraints(cls, value):
+        if not isinstance(value, dict) or not isinstance(value.get("instructions"), str) or not value["instructions"]:
+            return value
+        sections = [value["instructions"]]
+        for field, title in (("allowed_changes", "Allowed changes"), ("acceptance_checks", "Acceptance checks")):
+            if field not in value:
+                continue
+            items = value[field]
+            if not isinstance(items, list) or any(not isinstance(item, str) for item in items):
+                raise ValueError("Legacy revision constraints must be lists of strings")
+            if items:
+                sections.append(title + ":\n" + "\n".join("- " + item for item in items))
+        return {**value, "instructions": "\n\n".join(sections)}
 
 
 class RequestEvidenceDecision(GodDecisionBase):

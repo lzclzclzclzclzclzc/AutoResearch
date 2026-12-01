@@ -119,13 +119,13 @@ class DemoRuntimeAdapter:
             request, snapshot = context["arbitration_request"], context["snapshot"]
             value = {"arbitration_id": request["arbitration_id"], "snapshot_hash": request["snapshot_hash"],
                 "content_markdown": content, "rationale": "演示固定脚本：只处理当前冻结现场，不生成成员投票或实验事实。",
-                "evidence_refs": [], "limitations": ["固定脚本演示，非真实模型仲裁"], "unresolved_issue_ids": []}
+                "evidence_refs": [], "limitations": ["固定脚本演示，非真实模型仲裁"]}
             actions = request["allowed_actions"]
             if "select_candidate" in actions and snapshot.get("candidates") and not snapshot.get("blockers"):
                 value.update(action="select_candidate", selected_candidate_id=sorted(snapshot["candidates"])[0], minority_views=[])
             elif "repair_output" in actions and snapshot.get("winner") and snapshot.get("candidates"):
                 winner = snapshot["winner"]
-                value.update(action="repair_output", target_schema_hash=request["target_schema_hash"], source_fields=["/winner", "/candidates"],
+                value.update(action="repair_output", target_schema_hash=request["target_schema_hash"],
                     output={"content_markdown": content, "selected_candidate_id": winner,
                         "decision": snapshot["candidates"][winner] if snapshot.get("role") == "boss" else {},
                         "minority_views": [], "issues": snapshot.get("issues", [])})
