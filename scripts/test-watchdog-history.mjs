@@ -32,3 +32,18 @@ test('historical workspace discards current repair facts and retains initial det
   assert.deepEqual(view.watchdog_actions,[]);
   assert.equal(projectHistory(current,events,6).watchdog_events[0].created_at,events[0].occurred_at);
 });
+test('scope closure is replayed only after its receipt and does not imply a verified repair', () => {
+  const closed={...base,status:'scope_closed',closure_reason:'line_completed',
+    closure_evidence:{unresolved_execution_ids:['diagnostic-execution']}};
+  const closureEvents=[events[0],events[1],
+    {seq:4,type:'watchdog.scope_closed',occurred_at:'2026-11-01T01:02:00Z',payload:{event:closed}}];
+  const snapshot={project:{created_at:'2026-11-01T00:00:00Z'},watchdog_events:[closed]};
+  const before=projectHistory(snapshot,closureEvents,3).watchdog_events[0];
+  assert.equal(before.status,'diagnosing');
+  assert.equal(before.closure_reason,undefined);
+  const after=projectHistory(snapshot,closureEvents,4).watchdog_events[0];
+  assert.equal(after.status,'scope_closed');
+  assert.equal(after.closure_reason,'line_completed');
+  assert.equal(after.verified_progress,undefined);
+  assert.deepEqual(after.closure_evidence.unresolved_execution_ids,['diagnostic-execution']);
+});
