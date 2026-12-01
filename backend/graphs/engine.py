@@ -1367,7 +1367,9 @@ class ResearchEngine:
         finally:
             if monitor_task is not None:
                 if not monitor_task.done():
-                    monitor_task.cancel()
+                    finished = run.get("state", run.get("status")) in {
+                        "completed", "succeeded", "failed", "execution_failed", "early_stopped"}
+                    monitor_task.cancel("monitor_run_finished" if finished else None)
                 await asyncio.gather(monitor_task, return_exceptions=True)
         if run.get("state") == "unknown":
             raise RuntimeBlocked("runner_unknown", "正式实验状态未知，保留资源并等待对账，禁止重复启动")

@@ -52,7 +52,8 @@ export function projectHistory(snapshot: Data, allEvents: Data[], seq: number): 
     const refs = events.filter(e => e.execution_id === (x.execution_attempt_id || x.execution_id || x.id));
     const last = refs.filter(e => /^agent\.(completed|failed|cancelled)$/.test(e.type)).at(-1);
     return { id:x.id,execution_id:x.execution_id,execution_attempt_id:x.execution_attempt_id,agent_id:x.agent_id,task_id:x.task_id,
-      started_at:x.started_at,attempt:x.attempt,status:last?.type.split('.')[1] || 'running',events:refs };
+      started_at:x.started_at,attempt:x.attempt,status:last?.payload?.exit_confirmed === false ? 'unknown' : last?.type.split('.')[1] || 'running',
+      cancellation_reason:last?.payload?.cancellation_reason,exit_confirmed:last?.payload?.exit_confirmed,events:refs };
   });
   const agents = (snapshot.agents || []).map((a: Data) => ({...a,status:executions.filter((x: Data) => x.agent_id === (a.agent_id || a.id)).at(-1)?.status || 'idle'}));
   const nodes = (snapshot.topology?.nodes || []).map((n: Data) => {

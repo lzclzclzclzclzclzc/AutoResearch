@@ -455,13 +455,20 @@ class DshRuntimeAdapter:
                     except (psutil.Error, OSError):
                         exit_confirmed = False
                 cancelled = isinstance(error, (ResearchStopped, asyncio.CancelledError))
+                monitor_finished = (isinstance(error, asyncio.CancelledError)
+                    and error.args == ("monitor_run_finished",)
+                    and role == "implementation" and turn_id.startswith("monitor-"))
                 safe_error = {"code": getattr(error, "code", type(error).__name__),
-                    "message": str(error) if isinstance(error, RuntimeBlocked) else "研究已停止，执行已取消。" if cancelled else "DSH 运行失败，请检查本地运行时。",
+                    "message": str(error) if isinstance(error, RuntimeBlocked) else "本次执行已取消，已保留已有内容。" if cancelled else "DSH 运行失败，请检查本地运行时。",
                     "http_status": getattr(error, "http_status", None), "provider_error_code": getattr(error, "provider_error_code", None)}
+                if monitor_finished:
+                    safe_error.update(code="monitor_run_finished", cancellation_reason="experiment_finished",
+                        message="实验已结束，进度监控已停止。" if exit_confirmed else "实验已结束，正在确认进度监控退出。")
                 try:
                     self.store.patch("execution", logical_key, status="unknown" if not exit_confirmed else "interrupted" if isinstance(error, (ResearchStopped, asyncio.CancelledError)) else "failed",
                                      error_code=safe_error["code"], error_message=safe_error["message"], error=safe_error,
                                      http_status=safe_error["http_status"], provider_error_code=safe_error["provider_error_code"],
+                                     cancellation_reason=safe_error.get("cancellation_reason"),
                                      exit_confirmed=exit_confirmed, completed_at=datetime.now(timezone.utc).isoformat(), **cleanup_receipt)
                     self.store.emit(research_id, "agent.cancelled" if isinstance(error, (ResearchStopped, asyncio.CancelledError)) else "agent.failed",
                         {"mode": "live", "execution_attempt_id": execution_id, **safe_error,

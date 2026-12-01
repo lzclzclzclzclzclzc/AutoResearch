@@ -38,7 +38,13 @@ export function items(value: any): Data[] {
   return Array.isArray(value) ? value : value?.items || value?.projects || value?.conversations || value?.messages || value?.providers || value?.nodes || value?.events || [];
 }
 export const projectId = (p: Data) => p.research_id || p.id;
-export const label = (value?: string) => ({
+export const label = (value?: string | Data): string => {
+  if (value && typeof value === 'object') {
+    if (['interrupted','cancelled'].includes(value.status) && value.exit_confirmed === true &&
+        value.cancellation_reason === 'experiment_finished') return '监控已结束';
+    value = value.status as string | undefined;
+  }
+  return ({
   idle: '待命', created: '待启动', queued: '排队中', running: '运行中', waiting: '等待中',
   blocked: '需要处理', pausing: '暂停中', paused: '已暂停', terminating: '正在终止', terminated: '已终止',
   completed: '已完成', failed: '失败', cancelled: '已取消', interrupted:'已中断', verifying: '验证中',
@@ -53,6 +59,7 @@ export const label = (value?: string) => ({
   user_requested:'用户立即终止',time_limit_reached:'总运行时间已到期',control_restarted:'控制服务重启，旧研究已隔离',
   launcher_shutdown:'启动器已关闭',credential_missing:'尚未配置有效模型凭据',credential_invalid:'模型凭据无效',
 }[value || ''] || value || '—');
+};
 export const time = (value?: string) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—';
 export const duration = (seconds: number) => {
   const s = Math.max(0, Math.floor(seconds));
