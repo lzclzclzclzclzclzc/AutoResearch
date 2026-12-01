@@ -1,0 +1,117 @@
+"""Formal experiments read explicitly bound inputs from isolated attempt directories."""
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+from backend.adapters.dsh import RuntimeBlocked
+from backend.graphs.engine import ResearchEngine
+from backend.persistence.store import Store
+from backend.runtime.control import ControlSupervisor
+from backend.runtime.runner import RunnerSupervisor
+from backend.services.credentials import CredentialService
+from packages.contracts.research import ExperimentSpec
+
+
+CSV = "data/raw/winequality-red.csv"
+PROGRAM = '''import json, os
+from pathlib import Path
+input_dir = os.environ["AUTORESEARCH_INPUT_DIR"]
+workspace = Path(os.environ["AUTORESEARCH_WORKSPACE_DIR"]).resolve()
+assert workspace == Path.cwd().resolve()
+value = (Path(input_dir) / "data/raw/winequality-red.csv").read_text(encoding="utf-8") if input_dir else "synthetic"
+Path("metrics.json").write_text(json.dumps({"value": value, "input_dir": input_dir, "workspace": str(workspace)}), encoding="utf-8")
+'''
+
+
+@pytest.fixture
+async def runtime(tmp_path, monkeypatch, request):
+    selected = tmp_path / "选择 数据" if getattr(request, "param", True) else None
+    if selected:
+        (selected / CSV).parent.mkdir(parents=True)
+        (selected / CSV).write_text("quality\n7\n", encoding="utf-8")
+    store = Store(tmp_path / "managed")
+    project = store.start_project(store.create_project({
+        "client_request_id": "formal-inputs", "topic": "input path fixture", "mode": "demo",
+        "workspace_path": str(selected) if selected else None, "max_runtime_seconds": 120,
+        "team": {"n": 1, "m1": 1, "m2": 1, "boss_members": 1, "k": 1},
+    })["id"])
+    control = ControlSupervisor(tmp_path / "control")
+    control.register_project(project["id"], project["deadline_at"])
+    runner = RunnerSupervisor(store.data_dir, control)
+    spec = ExperimentSpec(spec_id="input-spec", version=1, question="read selected input",
+        fixed={"fixture": 1}, metrics=["value"], deadline_at=project["deadline_at"], discussion_protocol=2)
+    store.put("spec", spec.spec_id, spec.model_dump(), project["id"])
+    store.put("cycle", "cycle", {"line_id": "line-01", "direction_epoch": 1, "k": 1,
+        "completed_verify_rounds": 0, "status": "active"}, project["id"])
+    store.update_line(project["id"], "line-01", cycle_id="cycle", active_spec_id=spec.spec_id)
+    checkpoint = AsyncSqliteSaver.from_conn_string(str(tmp_path / "checkpoints.sqlite"))
+    saver = await checkpoint.__aenter__()
+    engine = ResearchEngine(store, control, runner, CredentialService(store.data_dir, store), saver)
+    state = {"research_id": project["id"], "line_id": "line-01", "spec_id": spec.spec_id,
+        "direction_epoch": 1, "cycle_id": "cycle", "revision": 1, "task_id": "input-task"}
+    scene = SimpleNamespace(engine=engine, store=store, runner=runner, state=state, selected=selected,
+        contexts=[], bad_config_once=False)
+    original = engine.demo._produce_turn
+    async def model(**args):
+        output = await original(**args)
+        if args["schema"].__name__ == "Implementation":
+            scene.contexts.append(args["context"])
+            output.update(files={"main.py": PROGRAM}, entrypoint="main.py")
+            if scene.bad_config_once and len(scene.contexts) == 1:
+                output["actual_config"] = {"fixture": 2}
+        return output
+    monkeypatch.setattr(engine.demo, "_produce_turn", model)
+    try:
+        yield scene
+    finally:
+        await engine.close()
+        await checkpoint.__aexit__(None, None, None)
+        runner.close()
+        control.close()
+
+
+async def implement(scene):
+    scene.state.update(await scene.engine.implement(scene.state))
+
+
+async def run(scene):
+    scene.state.update(await scene.engine.organize(scene.state))
+    scene.state.update(await scene.engine.run_experiment(scene.state))
+    result = scene.store.get("run", scene.state["run_id"])
+    assert result["state"] == "completed", result.get("error") or scene.runner.collect(result["id"])["text"]
+    metrics = json.loads((Path(result["cwd"]) / "metrics.json").read_text(encoding="utf-8"))
+    return result, metrics
+
+
+@pytest.mark.asyncio
+async def test_formal_child_reads_selected_nested_csv_without_ancestor_search(runtime):
+    scene = runtime
+    decoy = scene.store.data_dir / CSV
+    decoy.parent.mkdir(parents=True)
+    decoy.write_text("wrong ancestor dataset", encoding="utf-8")
+    before = (scene.selected / CSV).read_bytes()
+    await implement(scene)
+    result, metrics = await run(scene)
+    assert metrics["value"] == "quality\n7\n"
+    assert Path(metrics["workspace"]) == Path(result["cwd"])
+    assert result["input_dir"] == str(scene.selected.resolve())
+    assert not Path(result["cwd"]).is_relative_to(scene.selected)
+    assert (scene.selected / CSV).read_bytes() == before
+    assert not (scene.selected / "metrics.json").exists()
+    assert decoy.read_text(encoding="utf-8") == "wrong ancestor dataset"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime", [False], indirect=True)
+async def test_unconfigured_input_and_workspace_do_not_inherit_parent_values(runtime, monkeypatch):
+    monkeypatch.setenv("AUTORESEARCH_INPUT_DIR", "unrelated-parent-input")
+    monkeypatch.setenv("AUTORESEARCH_WORKSPACE_DIR", "unrelated-parent-output")
+    await implement(runtime)
+    result, metrics = await run(runtime)
+    assert metrics["value"] == "synthetic"
+    assert metrics["input_dir"] == ""
+    assert result["input_dir"] is None
+    assert Path(metrics["workspace"]) == Path(result["cwd"])

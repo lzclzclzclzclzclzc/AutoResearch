@@ -359,6 +359,7 @@ class ResourceService:
             allocation.update(**binding, state="starting")
             run = {**allocation, "experiment_run_id": run_id, "run_id": run_id, "state": "starting",
                 "code_version": payload["code_version"], "command": payload.get("command"), "cwd": payload.get("cwd"),
+                "input_dir": payload.get("input_dir"),
                 "pid": None, "process_create_time": None, "verification_status": "verification_pending"}
             self._put_allocation(c, allocation)
             self._put_run(c, run)
@@ -728,7 +729,9 @@ class RunnerSupervisor:
                     raise ResourceConflict("Allocated GPU is unavailable or occupied externally")
                 if not physical_gpus[gpu].get("occupancy_known") or physical_gpus[gpu].get("process_ids"):
                     raise ResourceConflict("GPU occupancy is unknown or an external process holds the device")
-            environment = sanitized_environment(payload.get("env"), run.get("gpu_uuids"))
+            environment = sanitized_environment({**(payload.get("env") or {}),
+                "AUTORESEARCH_INPUT_DIR": run.get("input_dir") or "",
+                "AUTORESEARCH_WORKSPACE_DIR": str(Path(run["cwd"]).resolve())}, run.get("gpu_uuids"))
             log_path = Path(run["log_path"])
             log_path.parent.mkdir(parents=True, exist_ok=True)
             if not self.control.allows_progress(rid, run["control_generation"], self._control_epoch):

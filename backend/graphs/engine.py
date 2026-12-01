@@ -1001,6 +1001,21 @@ class ResearchEngine:
         raw = self.store.get("spec", state["spec_id"])
         return ExperimentSpec.model_validate({k: v for k, v in raw.items() if k in ExperimentSpec.model_fields})
 
+    def formal_input_paths(self, state):
+        """Resolve the selected input root independently of the experiment cwd."""
+        selected = self.store.project(state["research_id"]).get("workspace_path")
+        input_dir = None
+        if selected:
+            try:
+                root = Path(selected).expanduser()
+                if not root.is_absolute():
+                    raise ValueError("input directory must be absolute")
+                input_dir = str(root.resolve())
+            except (OSError, ValueError, RuntimeError) as error:
+                raise RuntimeBlocked("research_input_unavailable", "用户数据目录无法解析，请检查研究的数据目录设置") from error
+        return {"input_dir": input_dir, "input_env": "AUTORESEARCH_INPUT_DIR",
+            "workspace_env": "AUTORESEARCH_WORKSPACE_DIR"}
+
     async def implement(self, state):
         await self.line_open(state)
         spec = self.spec(state)
@@ -1298,6 +1313,8 @@ class ResearchEngine:
         # their actual original cwd, including pre-upgrade run-1 identities.
         prior = await asyncio.to_thread(self.runner.status, run_id) if allocation.get("bound_run_id") else {}
         workspace = Path(prior.get("cwd") or (Path(impl["cwd"]).parent / (Path(impl["cwd"]).name + "-runs") / f"attempt-{attempt}"))
+        input_dir = (prior.get("input_dir") if prior.get("cwd") else impl["input_dir"] if "input_dir" in impl
+            else self.formal_input_paths(state)["input_dir"])
         if not prior.get("cwd"):
             workspace.mkdir(parents=True, exist_ok=True)
             for relative, source in impl["files"].items():
@@ -1311,7 +1328,7 @@ class ResearchEngine:
                 else:
                     target.write_bytes(source.encode("utf-8"))
         payload = {**allocation, "experiment_run_id": run_id, "start_operation_id": run_id + ":start", "command": [sys.executable, "-u", impl["entrypoint"], *impl["arguments"]],
-                   "cwd": str(workspace), "code_version": impl["code_version"]}
+                   "cwd": str(workspace), "code_version": impl["code_version"], "input_dir": input_dir}
         await self.line_open(state)
         try:
             run = await asyncio.to_thread(self.runner.start, payload)

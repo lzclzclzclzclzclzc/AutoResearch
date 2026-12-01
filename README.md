@@ -100,6 +100,8 @@ Watch Dog 使用 SDK 的 `danger-full-access` 模式，可调用原生文件、�
 
 创建研究时指定的代码/数据目录可通过受限输入工具分页读取，读取的来源与内容哈希会登记为证据。工具拒绝越出该目录、凭据文件、内部运行数据及逃逸链接；Paper 与 Organizer 不直接浏览输入目录。
 
+正式实验通过 `AUTORESEARCH_INPUT_DIR` 读取本计划绑定的用户数据目录，通过 `AUTORESEARCH_WORKSPACE_DIR` 获取本次可写输出目录；两者均为绝对路径。未配置外部输入时前者为空字符串。
+
 如果已经安装了**版本完全匹配**的官方 DSH CLI，可显式配置 `AUTORESEARCH_DSH_BIN` 使用官方 SDK 的公开 `dsh_bin` 参数。适配层会核对版本，不会静默退回其他模型或模拟模式。未设置时使用 SDK 打包运行时。
 
 ```powershell
