@@ -119,6 +119,43 @@ async def test_unconfigured_input_and_workspace_do_not_inherit_parent_values(run
 
 
 @pytest.mark.asyncio
+async def test_input_binding_survives_setting_change_code_repair_and_experiment_retry(runtime, tmp_path):
+    scene = runtime
+    await implement(scene)
+    other = tmp_path / "replacement-input"
+    (other / CSV).parent.mkdir(parents=True)
+    (other / CSV).write_text("quality\n99\n", encoding="utf-8")
+    scene.store.update_project(scene.state["research_id"], workspace_path=str(other))
+    first, first_metrics = await run(scene)
+    scene.state["experiment_attempt"] = 2
+    retry, retry_metrics = await run(scene)
+    scene.state["code_attempt"] = 2
+    await implement(scene)
+    repaired, repaired_metrics = await run(scene)
+    assert first_metrics["value"] == retry_metrics["value"] == repaired_metrics["value"] == "quality\n7\n"
+    assert len({first["cwd"], retry["cwd"], repaired["cwd"]}) == 3
+    assert all(result["input_dir"] == str(scene.selected.resolve()) for result in (first, retry, repaired))
+    assert len(scene.contexts) == 2
+    assert all(context["runtime_paths"]["input_dir"] == str(scene.selected.resolve()) for context in scene.contexts)
+    assert scene.store.get("implementation", scene.state["implementation_id"])["input_dir"] == str(scene.selected.resolve())
+
+
+@pytest.mark.asyncio
+async def test_completed_attempt_rejoins_after_input_is_moved(runtime, tmp_path):
+    scene = runtime
+    await implement(scene)
+    first, metrics = await run(scene)
+    scene.selected.rename(tmp_path / "moved-input")
+    scene.state.update(await scene.engine.run_experiment(scene.state))
+    replay = scene.store.get("run", scene.state["run_id"])
+    assert replay["id"] == first["id"]
+    assert replay["cwd"] == first["cwd"]
+    assert replay["input_dir"] == first["input_dir"]
+    assert json.loads((Path(replay["cwd"]) / "metrics.json").read_text(encoding="utf-8")) == metrics
+    assert len(scene.runner.status()["runs"]) == 1
+
+
+@pytest.mark.asyncio
 async def test_generation_and_config_repair_receive_identical_runtime_path_contract(runtime):
     scene = runtime
     scene.bad_config_once = True

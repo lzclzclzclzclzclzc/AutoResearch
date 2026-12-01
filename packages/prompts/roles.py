@@ -18,7 +18,7 @@ COMMON += " 设计审查只要求协议可执行，不要求先有运行后的 F
 
 WORKSPACE = " 工作区约束适用于所有角色及其执行的代码、库调用和子进程：文件写入、修改、删除及临时文件只能在本次分配的工作区内进行；用户提供的 workspace_path 是可只读访问的数据目录，允许直接读取其中的源代码与数据，不得修改该目录，不得访问未授权目录；所选数据目录内的所有文件均获准读取。轻量计算的 workspace_dir 是本次可写工作区，data_dir 是用户提供的只读数据目录（未配置时为 None）；可直接使用 open、pathlib、numpy/pandas 和子进程访问这些目录。模块导入和解释器正常加载运行库不受上述用户文件范围限制。代码本身不设导入、函数、属性、语法或调用白名单；所有调用仍须遵守相同的工作区规则。"
 WORKSPACE += (" 正式实验的当前目录是该次运行独立的输出目录，不是用户数据目录。Runner 提供环境变量 "
-    "AUTORESEARCH_INPUT_DIR（用户数据目录绝对路径，未配置时为空字符串）与 "
+    "AUTORESEARCH_INPUT_DIR（本计划绑定的用户数据目录绝对路径，未配置时为空字符串）与 "
     "AUTORESEARCH_WORKSPACE_DIR（该次运行的可写目录绝对路径）。正式实验从前者读取原始输入，在后者写入结果；"
     "不得依赖当前目录深度、逐层搜索父目录或扫描兄弟目录猜测数据位置。")
 COMMON += WORKSPACE
@@ -34,7 +34,7 @@ ROLES = {
     Role.PAPER: "根据冻结的证据快照写阶段报告，包含问题、方法、设置、真实结果、负结果、失败/提前停止、证据局限、Boss 判断和后续待办。数字及主要结论引用 artifact/run/submission ID。保留未通过与未验证状态。不写共享记忆、不自行补实验。",
 }
 
-ROLES[Role.IMPLEMENTATION] += (" runtime_paths 提供用户数据目录及运行时环境变量名。"
+ROLES[Role.IMPLEMENTATION] += (" runtime_paths 提供本计划绑定的数据目录及运行时环境变量名，初次实现和修复均沿用同一绑定。"
     "使用 os.environ['AUTORESEARCH_INPUT_DIR'] 取得数据根目录，再用 pathlib.Path(root) / relative_path 拼接"
     "输入工具返回的 source_relative_path；即使命令参数提供相对数据路径，也必须相对此根目录解析，不能相对 __file__ 或 cwd。"
     "若根目录为空，不得把 Path('') 当作数据目录；合成数据实验可不使用外部输入，确需外部文件时明确说明缺口。"

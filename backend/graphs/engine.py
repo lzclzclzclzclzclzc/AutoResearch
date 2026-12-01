@@ -1002,18 +1002,23 @@ class ResearchEngine:
         return ExperimentSpec.model_validate({k: v for k, v in raw.items() if k in ExperimentSpec.model_fields})
 
     def formal_input_paths(self, state):
-        """Resolve the selected input root independently of the experiment cwd."""
-        selected = self.store.project(state["research_id"]).get("workspace_path")
-        input_dir = None
-        if selected:
-            try:
-                root = Path(selected).expanduser()
-                if not root.is_absolute():
-                    raise ValueError("input directory must be absolute")
-                input_dir = str(root.resolve())
-            except (OSError, ValueError, RuntimeError) as error:
-                raise RuntimeBlocked("research_input_unavailable", "用户数据目录无法解析，请检查研究的数据目录设置") from error
-        return {"input_dir": input_dir, "input_env": "AUTORESEARCH_INPUT_DIR",
+        """Bind input location once per spec, before generating any experiment code."""
+        with self.store.connect(True) as connection:
+            binding = self.store._get(connection, "experiment_input", state["spec_id"])
+            if binding is None:
+                selected = self.store._project(connection, state["research_id"]).get("workspace_path")
+                input_dir = None
+                if selected:
+                    try:
+                        root = Path(selected).expanduser()
+                        if not root.is_absolute():
+                            raise ValueError("input directory must be absolute")
+                        input_dir = str(root.resolve())
+                    except (OSError, ValueError, RuntimeError) as error:
+                        raise RuntimeBlocked("research_input_unavailable", "用户数据目录无法解析，请检查研究的数据目录设置") from error
+                binding = self.store._put(connection, "experiment_input", state["spec_id"],
+                    {"input_dir": input_dir}, state["research_id"])
+        return {"input_dir": binding["input_dir"], "input_env": "AUTORESEARCH_INPUT_DIR",
             "workspace_env": "AUTORESEARCH_WORKSPACE_DIR"}
 
     async def implement(self, state):
@@ -1133,7 +1138,8 @@ class ResearchEngine:
             raise RuntimeBlocked("invalid_entrypoint", "实验入口必须是工作区内的文件")
         result = implementation.model_dump()
         code_version = digest(implementation.files)
-        self.store.put("implementation", implementation_id, {**result, "spec_id": state["spec_id"], "cwd": str(workspace), "code_version": code_version}, state["research_id"])
+        self.store.put("implementation", implementation_id, {**result, "spec_id": state["spec_id"],
+            "cwd": str(workspace), "code_version": code_version, "input_dir": runtime_paths["input_dir"]}, state["research_id"])
         for chain in self.store.list("recovery_chain", state["research_id"]):
             if (chain.get("source_task_id") == state["task_id"] and chain.get("scope_id") == state["cycle_id"] and
                     chain.get("resume_point") == "line.implement" and chain["status"] not in {"fulfilled", "cancelled"}):
