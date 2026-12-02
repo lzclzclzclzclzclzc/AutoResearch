@@ -1,0 +1,404 @@
+"""Short durable control operations for Python owned by the DSH subprocess service.
+
+This module prepares and publishes work; it never creates or terminates a process.
+The bootstrap's exclusive claim fences a replay of an acknowledged launch token.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import shutil
+import stat
+import sys
+import threading
+import time
+from pathlib import Path
+
+from .control import ControlUnavailable, _canonical, iso_now, timestamp
+from .processes import identity_alive, sanitized_environment
+from .scientific_json import loads as scientific_loads, numeric_status
+
+TERMINAL = {'completed', 'execution_failed', 'cancelled', 'interrupted'}
+OPERATIONS = {'prepare', 'claim', 'status', 'complete', 'cancel'}
+
+
+def _write_json(path: Path, value: dict) -> None:
+    temporary = path.with_suffix(path.suffix + '.tmp')
+    temporary.write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')
+    temporary.replace(path)
+
+
+def _identity_exited(pid, created) -> bool:
+    """Inspection errors are unknown, never proof that an owner has exited."""
+    if not pid or created is None:
+        return False
+    import psutil
+    try:
+        process = psutil.Process(pid)
+        return abs(process.create_time() - created) >= .02 or process.status() == psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return True
+    except (OSError, psutil.Error):
+        return False
+
+
+class DshLightCpuProtocol:
+    def __init__(self, service):
+        self.service = service
+        self.workers = {}
+
+    @staticmethod
+    def fingerprint(payload):
+        return hashlib.sha256(_canonical({key: payload.get(key, [] if key == 'evidence_ids' else None)
+            for key in ('research_id', 'agent_id', 'role', 'code', 'evidence_ids')})).hexdigest()
+
+    def _allowed(self, job):
+        service = self.service
+        try:
+            return (not service.closed.is_set() and job['research_id'] not in service.stopped
+                and job.get('parent_execution_id') not in service.cancelled_parents
+                and service.admission_check(job['research_id']) and service._parent_alive(job)
+                and time.time() < job['deadline_at']
+                and service.control.allows_progress(job['research_id'], job['control_generation'], job.get('control_epoch')))
+        except ControlUnavailable:
+            return False
+
+    def operation(self, payload):
+        service = self.service
+        operation = payload.get('operation')
+        if operation not in OPERATIONS:
+            raise ValueError('Unknown light CPU operation')
+        execution_id, token = payload.get('execution_id'), payload.get('launch_token')
+        if not isinstance(execution_id, str) or not execution_id:
+            raise ValueError('Light CPU requires a stable execution identity')
+        if not isinstance(token, str) or not token or len(token) > 256:
+            raise ValueError('Light CPU requires a launch token')
+        fingerprint = self.fingerprint(payload)
+        with service.lock:
+            if service.closed.is_set():
+                raise ControlUnavailable('Runner is closing; retry with its current owner')
+            job = service.jobs.get(execution_id)
+            if job:
+                if job.get('execution_backend') != 'dsh':
+                    raise ValueError('Execution belongs to a different backend')
+                if job['content_hash'] != fingerprint:
+                    raise ValueError('执行 ID 不能用于不同内容')
+                for key in ('research_id', 'agent_id', 'role', 'parent_execution_id', 'control_generation'):
+                    if job.get(key) != payload.get(key):
+                        raise PermissionError('Execution identity binding mismatch')
+            elif operation not in {'prepare', 'cancel'}:
+                raise ValueError('Unknown lightweight execution')
+            else:
+                job = self._reserve(payload, fingerprint, cancelled=operation == 'cancel')
+            if operation == 'cancel':
+                self._cancel(job, 'tool_cancelled')
+            elif operation == 'complete':
+                self._complete(job, payload)
+            else:
+                self._inspect(job)
+                if operation == 'claim' and job['state'] == 'prepared' and not job.get('stop_requested'):
+                    # Persist the winner before issuing any spawn descriptor. A
+                    # failed ACK may replay only this same token, never a new one.
+                    claimed = {**job, 'state': 'claimed', 'launch_token': token, 'process_creation_started': True}
+                    service.resources.update_light(claimed)
+                    job.update(claimed)
+                    self._write_spec(job)
+            self._schedule(job)
+            return self._response(job, token, operation == 'claim')
+
+    def _reserve(self, payload, fingerprint, cancelled=False):
+        from backend.persistence.store import Store
+        from .light_cpu import LIGHT_CPU_MEMORY_BYTES, ROLES, validate_numeric_code
+        service = self.service
+        role, rid, agent = payload['role'], payload['research_id'], payload['agent_id']
+        if role not in ROLES:
+            raise PermissionError('该角色无轻量 CPU 执行权限')
+        ids = payload.get('evidence_ids', [])
+        if not isinstance(ids, list) or any(not isinstance(eid, str) or not eid for eid in ids):
+            raise ValueError('Evidence IDs must be a list of identities')
+        if role == 'verify' and not ids:
+            raise ValueError('Verify 只能分析已有证据，至少提供一个 evidence_id')
+        code = payload.get('code')
+        if not isinstance(code, str):
+            raise ValueError('Python code must be text')
+        validate_numeric_code(code)
+        if (payload.get('parent_pid') is not None or payload.get('parent_create_time') is not None) and not payload.get('parent_execution_id'):
+            raise ValueError('父进程监督身份必须绑定父执行 ID')
+        store = Store(service.data_dir)
+        agent_record = store.get('agent', f'{rid}:{agent}')
+        if not agent_record or agent_record.get('role') not in (role, f'{role}_member'):
+            raise PermissionError('Agent 身份与研究角色不匹配')
+        project = store.project(rid)
+        control = {'control_epoch': None} if cancelled else service.control.status(rid)
+        job = {key: payload.get(key) for key in ('research_id', 'agent_id', 'role', 'line_id',
+            'execution_id', 'parent_execution_id', 'parent_pid', 'parent_create_time')}
+        directory = service.directory / hashlib.sha256(job['execution_id'].encode()).hexdigest()[:24]
+        job.update(content_hash=fingerprint, execution_backend='dsh', state='preparing',
+            light_cpu=True, cpu_cores=1, memory_bytes=LIGHT_CPU_MEMORY_BYTES, gpu_uuids=[],
+            control_generation=payload.get('control_generation', 1), control_epoch=control['control_epoch'],
+            deadline_at=timestamp(project['deadline_at']), runner_instance_id=service.instance_id,
+            runner_generation=service.generation, started_at=iso_now(), pid=None,
+            process_creation_started=False, reconciliation_pending=False, code=code, evidence_ids=ids,
+            workspace_dir=str(directory), data_dir=str(Path(project['workspace_path']).expanduser().resolve())
+                if project.get('workspace_path') else None, log_path=str(directory / 'stdout.log'),
+            result_path=str(directory / 'result.json'))
+        if not cancelled and not self._allowed(job):
+            raise ControlUnavailable('研究停止、到期或控制服务不可用')
+        # No in-memory admission is visible until the shared transaction commits.
+        if cancelled:
+            job.update(state='cancelled', stop_requested=True, stop_reason='tool_cancelled_before_admission',
+                process_tree_exited=True, ended_at=iso_now())
+            saved = service.resources.record_light_cancellation(job)
+        else:
+            saved = service.resources.reserve_light(job)
+        if saved.get('execution_backend') != 'dsh':
+            raise ValueError('Execution belongs to a different backend')
+        service.jobs[job['execution_id']] = saved
+        return saved
+
+    def _start_worker(self, job, action):
+        service = self.service
+        eid = job['execution_id']
+        if eid in self.workers or service.closed.is_set():
+            return
+        def run():
+            try:
+                action(job)
+            finally:
+                with service.lock:
+                    self.workers.pop(eid, None)
+        worker = threading.Thread(target=run, name=f'light-dsh-{eid[-24:]}', daemon=True)
+        self.workers[eid] = worker
+        worker.start()
+
+    def _schedule(self, job):
+        if job['state'] == 'preparing':
+            self._start_worker(job, self._prepare)
+        elif job['state'] == 'finalizing' or (job['state'] in TERMINAL and job.get('reconciliation_pending')):
+            self._start_worker(job, self._publish)
+
+    def _prepare(self, job):
+        from backend.persistence.store import Store
+        service = self.service
+        try:
+            store = Store(service.data_dir)
+            directory = Path(job['workspace_dir'])
+            directory.mkdir(parents=True, exist_ok=True)
+            inputs = directory / 'evidence'
+            inputs.mkdir(exist_ok=True)
+            evidence = {}
+            for eid in job['evidence_ids']:
+                if job.get('stop_requested') or service.closed.is_set():
+                    raise ControlUnavailable('Evidence preparation cancelled')
+                metadata, source = store.artifact(eid)
+                if metadata.get('research_id') != job['research_id']:
+                    raise PermissionError('证据不属于当前研究')
+                target = inputs / (hashlib.sha256(eid.encode()).hexdigest()[:24] + source.suffix)
+                if target.exists():
+                    target.chmod(stat.S_IWRITE | stat.S_IREAD)
+                shutil.copyfile(source, target)
+                with target.open('rb') as stream:
+                    actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+                if actual != metadata['sha256']:
+                    raise ValueError('证据完整性检查失败')
+                target.chmod(stat.S_IREAD)
+                evidence[eid] = {'name': metadata['name'], 'sha256': actual, 'path': str(target)}
+            _write_json(directory / 'inputs.json', {'evidence': evidence,
+                'workspace_dir': str(directory), 'data_dir': job.get('data_dir')})
+            (directory / 'analysis.py').write_text(job['code'], encoding='utf-8')
+            shutil.copyfile(Path(__file__).with_name('light_cpu_child.py'), directory / 'run_numeric.py')
+            with service.lock:
+                if job.get('stop_requested') or not self._allowed(job):
+                    raise ControlUnavailable('准备完成前控制门禁已关闭')
+                service.control.register_process(job['research_id'], job['execution_id'], kind='light_cpu_dsh',
+                    control_epoch=job['control_epoch'], control_generation=job['control_generation'],
+                    supervisor_id=service.instance_id)
+                prepared = {**job, 'state': 'prepared'}
+                service.resources.update_light(prepared)
+                job.update(prepared)
+        except Exception as error:
+            with service.lock:
+                # No launch descriptor is ever returned while preparation runs.
+                job.update(state='finalizing', terminal_state='cancelled' if isinstance(error, ControlUnavailable)
+                    or job.get('stop_requested') else 'execution_failed', error=str(error),
+                    process_tree_exited=True, reconciliation_pending=True, ended_at=iso_now())
+                try:
+                    service.resources.update_light(job)
+                except Exception:
+                    pass
+
+    def _write_spec(self, job):
+        directory = Path(job['workspace_dir'])
+        _write_json(directory / 'dsh-context.json', {key: job.get(key) for key in (
+            'execution_id', 'launch_token', 'deadline_at', 'parent_pid', 'parent_create_time', 'memory_bytes', 'cpu_cores')}
+            | {'inputs_path': str(directory / 'inputs.json'), 'result_path': job['result_path'],
+                'identity_path': str(directory / 'bootstrap.receipt.json'),
+                'gate_path': str(directory / 'launch-gate.json'), 'cancel_path': str(directory / 'cancel.json'),
+                'claim_path': str(directory / 'bootstrap.claim'),
+                'workspace_dir': str(directory), 'log_path': job['log_path']})
+
+    def _response(self, job, token, include_spawn=False):
+        ready = job['state'] in TERMINAL and not job.get('reconciliation_pending')
+        may_spawn = bool(job.get('launch_token') == token
+            and job['state'] == 'claimed' and not job.get('stop_requested') and not job.get('pid'))
+        response = {'execution_id': job['execution_id'], 'state': job['state'],
+            'result_ready': ready, 'ready_to_spawn': may_spawn or job['state'] == 'prepared',
+            'owns_launch': job.get('launch_token') == token, 'stop_requested': bool(job.get('stop_requested')),
+            'deadline_at': job['deadline_at']}
+        if may_spawn and include_spawn:
+            # Repair a spec write whose ACK was lost after the durable claim.
+            self._write_spec(job)
+            directory = Path(job['workspace_dir'])
+            env = sanitized_environment({'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'})
+            env['TMP'] = env['TEMP'] = str(directory)
+            response['spawn'] = {'argv': [sys.executable, str(Path(__file__).with_name('light_cpu_dsh_child.py')),
+                str(directory / 'dsh-context.json')], 'cwd': str(directory), 'env': env}
+        if ready:
+            response['result'] = copy.deepcopy({key: value for key, value in job.items() if key not in {'code', 'launch_token'}})
+        return response
+
+    def _cancel(self, job, reason):
+        if job['state'] in TERMINAL or job['state'] == 'finalizing':
+            return
+        cancelled = {**job, 'stop_requested': True, 'stop_reason': reason, 'terminal_state': 'cancelled'}
+        if not job.get('launch_token'):
+            cancelled.update(state='finalizing', process_tree_exited=True, ended_at=iso_now(), reconciliation_pending=True)
+        else:
+            cancelled['state'] = 'stopping'
+        self.service.resources.update_light(cancelled)
+        job.update(cancelled)
+        directory = Path(job['workspace_dir'])
+        if directory.exists():
+            _write_json(directory / 'cancel.json', {'launch_token': job.get('launch_token'), 'reason': reason})
+        self._schedule(job)
+
+    def _complete(self, job, payload):
+        if not job.get('launch_token') or payload['launch_token'] != job['launch_token']:
+            raise PermissionError('Only the bound DSH launch owner may complete an execution')
+        if job['state'] in TERMINAL or job['state'] == 'finalizing':
+            return
+        exit_code = payload.get('exit_code')
+        if exit_code is not None and type(exit_code) is not int:
+            raise ValueError('Exit code must be an integer or null')
+        if payload.get('process_tree_exited') is not True:
+            uncertain = {**job, 'state': 'stopping', 'completion_unconfirmed': True}
+            self.service.resources.update_light(uncertain)
+            job.update(uncertain)
+            return
+        # A live receipt contradicts an exit claim even from the bound caller.
+        if job.get('pid') and not _identity_exited(job['pid'], job.get('process_create_time')):
+            raise ValueError('DSH process exit has not been confirmed')
+        terminal = ('cancelled' if job.get('stop_requested') or payload.get('cancelled') or not self._allowed(job)
+            else 'completed' if exit_code == 0 and not payload.get('error') else 'execution_failed')
+        finalizing = {**job, 'state': 'finalizing', 'terminal_state': terminal,
+            'exit_code': exit_code, 'process_tree_exited': True, 'ended_at': iso_now(),
+            'reconciliation_pending': True, 'recovery_proof_reason': 'dsh_owner_confirmed_exit'}
+        if payload.get('error'):
+            finalizing['error'] = str(payload['error'])[:4000]
+        self.service.resources.update_light(finalizing)
+        job.update(finalizing)
+
+    def _inspect(self, job):
+        service = self.service
+        if service.closed.is_set() or job['state'] in TERMINAL or job['state'] == 'finalizing':
+            return
+        if not self._allowed(job):
+            self._cancel(job, 'progress_gate_closed')
+        if job['state'] == 'claimed' and not job.get('stop_requested'):
+            receipt = Path(job['workspace_dir']) / 'bootstrap.receipt.json'
+            try:
+                identity = json.loads(receipt.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                identity = None
+            if identity and identity.get('launch_token') == job.get('launch_token'):
+                pid, created = identity.get('pid'), identity.get('create_time')
+                if type(pid) is not int or not isinstance(created, (int, float)) or not identity_alive(pid, created):
+                    return
+                service.control.register_process(job['research_id'], job['execution_id'], pid=pid, create_time=created,
+                    kind='light_cpu_dsh', control_epoch=job['control_epoch'], control_generation=job['control_generation'],
+                    supervisor_id=service.instance_id)
+                running = {**job, 'pid': pid, 'process_create_time': created, 'state': 'running',
+                    'containment': identity.get('containment')}
+                service.resources.update_light(running)
+                job.update(running)
+                if self._allowed(job):
+                    _write_json(Path(job['workspace_dir']) / 'launch-gate.json', {'launch_token': job['launch_token']})
+                else:
+                    self._cancel(job, 'progress_gate_closed')
+        if job['state'] == 'running' and not job.get('stop_requested'):
+            gate = Path(job['workspace_dir']) / 'launch-gate.json'
+            if not gate.exists() and identity_alive(job.get('pid'), job.get('process_create_time')) and self._allowed(job):
+                _write_json(gate, {'launch_token': job['launch_token']})
+        # Only the actual contained SDK owner's exit can fence a late DSH
+        # spawn. The unrelated Runner lock is deliberately absent here.
+        if (os.name == 'nt' and job.get('launch_token') and _identity_exited(job.get('parent_pid'), job.get('parent_create_time'))
+                and (not job.get('pid') or _identity_exited(job['pid'], job.get('process_create_time')))):
+            finalizing = {**job, 'state': 'finalizing', 'terminal_state': job.get('terminal_state', 'interrupted'),
+                'process_tree_exited': True, 'reconciliation_pending': True, 'ended_at': iso_now(),
+                'recovery_proof_reason': 'contained_sdk_owner_exited'}
+            service.resources.update_light(finalizing)
+            job.update(finalizing)
+
+    def _publish(self, job):
+        from backend.persistence.store import Store
+        service = self.service
+        try:
+            final = copy.deepcopy(job)
+            final['state'] = final.get('terminal_state', final['state'])
+            if final['state'] == 'completed':
+                path = Path(final['result_path'])
+                if path.exists():
+                    try:
+                        final['result'] = scientific_loads(path.read_text(encoding='utf-8'))['result']
+                        final['result_numeric_status'] = numeric_status(final['result'])
+                    except (ValueError, KeyError, TypeError) as error:
+                        final.update(state='execution_failed', terminal_state='execution_failed',
+                            error='Invalid calculation result preview: ' + str(error)[:400])
+                preview = path.with_suffix('.txt')
+                if preview.exists():
+                    final['result_text'] = preview.read_text(encoding='utf-8')
+            service._artifacts(Store(service.data_dir), final)
+            # Persist all artifacts before releasing capacity or acknowledging
+            # completion. Observers see finalizing until this entire commit ends.
+            service.resources.update_light(final, terminal_proof=True)
+            service.control.complete_execution(final['execution_id'])
+            final['reconciliation_pending'] = False
+            service.resources.update_light(final, terminal_proof=True)
+            with service.lock:
+                job.update(final)
+        except Exception:
+            # Keep the immutable completion receipt for retries across restarts.
+            pass
+
+    def maintain(self):
+        service = self.service
+        with service.lock:
+            for job in service.jobs.values():
+                if job.get('execution_backend') != 'dsh':
+                    continue
+                try:
+                    self._inspect(job)
+                    self._schedule(job)
+                except Exception:
+                    # Failed control/storage reads cannot prove exit or release.
+                    continue
+
+    def cancel_matching(self, predicate, reason):
+        with self.service.lock:
+            # An old Runner may receive a late stop callback after handing its
+            # lock to a replacement. Its stale snapshots cannot prove exit.
+            if self.service.closed.is_set():
+                return
+            for job in self.service.jobs.values():
+                if job.get('execution_backend') == 'dsh' and predicate(job):
+                    self._cancel(job, reason)
+
+    def close(self):
+        # Runner must retain its exclusive owner lock until local workspace and
+        # ledger writers drain. DSH processes are independent and remain alive.
+        with self.service.lock:
+            workers = list(self.workers.values())
+        for worker in workers:
+            worker.join()

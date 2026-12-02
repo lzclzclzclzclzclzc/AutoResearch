@@ -71,6 +71,55 @@ def test_light_cpu_http_rejection_explains_code_rule_instead_of_claiming_no_perm
         server.close()
 
 
+def test_light_protocol_binds_execution_and_scope_to_capability(gateway):
+    from types import SimpleNamespace
+    received = []
+    gateway.runner = SimpleNamespace(light_cpu_operation=lambda payload: received.append(payload) or {
+        "execution_id": payload["execution_id"], "state": "preparing"})
+    token = capability(gateway, role="exploration")
+    result = gateway.call(token, {
+        "name": "run_light_cpu", "operation": "prepare", "call_id": "sdk-call-1",
+        "research_id": "forged", "execution_id": "forged", "parent_pid": 1,
+        "arguments": {"code": "result=42", "evidence_ids": []}})
+    assert result == {"execution_id": "execution:light:sdk-call-1", "state": "preparing"}
+    assert received[0]["research_id"] == gateway.project["id"]
+    assert received[0]["agent_id"] == "line-01/exploration"
+    assert received[0]["parent_execution_id"] == "execution"
+    assert received[0]["parent_pid"] is None
+    assert received[0]["operation"] == "prepare"
+
+
+@pytest.mark.parametrize("call_id", [None, "", 3])
+def test_light_protocol_requires_stable_sdk_call_id(gateway, call_id):
+    token = capability(gateway, role="exploration")
+    with pytest.raises(ValueError, match="stable SDK call"):
+        gateway.call(token, {"name": "run_light_cpu", "operation": "prepare",
+            "call_id": call_id, "arguments": {"code": "result=1"}})
+
+
+@pytest.mark.parametrize("operation", ["status", "complete", "cancel"])
+def test_light_cleanup_survives_stop_but_cannot_start_or_broaden_role(gateway, operation):
+    from types import SimpleNamespace
+    received = []
+    gateway.runner = SimpleNamespace(light_cpu_operation=lambda payload: received.append(payload) or {
+        "state": "cancelled", "result_ready": True})
+    token = capability(gateway, role="exploration")
+    payload = {"name": "run_light_cpu", "operation": operation, "call_id": "call",
+        "arguments": {"code": "result=1"}, "launch_token": "attempt",
+        "exit_code": None, "process_tree_exited": False, "cancelled": True}
+    gateway.control.terminate(gateway.project["id"])
+    assert gateway.call(token, payload)["result_ready"]
+    assert received[0]["exit_code"] is None and received[0]["process_tree_exited"] is False
+    for forbidden in ("prepare", "claim", "unknown"):
+        with pytest.raises((PermissionError, ValueError)):
+            gateway.call(token, {**payload, "operation": forbidden})
+    with pytest.raises(PermissionError):
+        gateway.call(capability(gateway, role="boss"), payload)
+    gateway.revoke(token)
+    with pytest.raises(PermissionError):
+        gateway.call(token, payload)
+
+
 def test_control_transport_loss_is_retryable_http_but_stop_is_not(gateway, monkeypatch):
     import httpx
     from backend.runtime.control import ControlUnavailable

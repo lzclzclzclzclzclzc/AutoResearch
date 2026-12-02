@@ -1,8 +1,10 @@
 // Public raw ToolDefinition registration for the locked 0.2.1-rc.2 tools API.
 // The Python gateway validates every canonical argument and source identity.
 // This dependency-free bundle loads through an absolute official profile overlay.
+import { runLightCpu } from './light-cpu.js'
+
 export const name = 'autoresearch-research-tools'
-export const inject = ['tools']
+export const inject = ['tools', 'subprocess']
 
 const delay = (ms, signal) => new Promise((resolve, reject) => {
   if (signal?.aborted) return reject(signal.reason || new Error('Aborted'))
@@ -101,6 +103,7 @@ export function apply(ctx) {
       name, description, parameters,
       output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       async execute(args, exec) {
+        if (name === 'run_light_cpu') return runLightCpu(ctx.subprocess, endpoint, token, args, exec)
         const response = await fetch(endpoint, {
           method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
           body: JSON.stringify({ name, arguments: args, call_id: exec.callId }), signal: exec.signal,

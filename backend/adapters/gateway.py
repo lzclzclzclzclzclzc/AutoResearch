@@ -136,10 +136,16 @@ class ToolGateway:
     def call(self, token, payload):
         with self.lock:
             context = self.capabilities.get(token)
-        if not context or not self.control.allows_progress(context["research_id"], context["control_generation"]):
+        name, args = payload.get("name"), payload.get("arguments", {})
+        # A stop revokes new work, not the ability of the still-bound runtime
+        # to observe or close its existing light execution. The service binds
+        # every operation to the original execution/content/owner below.
+        light_cleanup = name == "run_light_cpu" and payload.get("operation") in {
+            "status", "complete", "cancel"}
+        if not context or (not light_cleanup and not self.control.allows_progress(
+                context["research_id"], context["control_generation"])):
             raise PermissionError("Expired execution capability")
         research_id, role, agent_id = context["research_id"], context["role"], context["agent_id"]
-        name, args = payload.get("name"), payload.get("arguments", {})
         if name == "record_stream_event":
             return self.record_stream(context, args)
         if role == "watchdog" and name in {"read_watchdog_state", "apply_watchdog_action"}:
@@ -266,11 +272,21 @@ class ToolGateway:
             except (SyntaxError, ValueError) as error:
                 raise ResearchToolArgumentError("轻量计算 Python 语法错误：" + str(error)[:400]
                     + "。支持普通 Python，不限制导入、函数、属性或调用；文件操作须遵守工作区可写、用户数据目录只读的约束。请修正语法后重试。") from error
-            return self.runner.run_light_cpu({"research_id": research_id, "agent_id": agent_id, "role": role,
+            call_id = payload.get("call_id")
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise ValueError("Computation needs a stable SDK call identity")
+            operation = payload.get("operation")
+            if operation not in {"prepare", "status", "claim", "complete", "cancel"}:
+                raise ValueError("Unknown light execution operation")
+            request = {"research_id": research_id, "agent_id": agent_id, "role": role,
                 "line_id": context.get("line_id"), "code": args["code"], "evidence_ids": args.get("evidence_ids", []),
                 "control_generation": context["control_generation"], "parent_execution_id": context["execution_id"],
                 "parent_pid": context.get("sdk_owner_pid"), "parent_create_time": context.get("sdk_owner_create_time"),
-                "execution_id": context["execution_id"] + ":light:" + str(payload.get("call_id", "unknown"))})
+                "execution_id": context["execution_id"] + ":light:" + call_id, "operation": operation}
+            for field in ("launch_token", "exit_code", "process_tree_exited", "error", "cancelled"):
+                if field in payload:
+                    request[field] = payload[field]
+            return self.runner.light_cpu_operation(request)
         if name == "send_research_message":
             if not isinstance(payload.get("call_id"), str) or not payload["call_id"]:
                 raise ValueError("Communication needs a stable SDK call identity")

@@ -6,6 +6,7 @@ session persistence and execution deduplication without a user's API key.
 import asyncio
 import importlib.util
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,6 +36,15 @@ class DummyCredential:
 @pytest.mark.asyncio
 async def test_official_full_sdk_tools_stream_resume_and_dedup(tmp_path):
     requests = []
+    # Set to 311 for the real HeadersTimeout regression smoke; ordinary CI
+    # still exercises the same pinned runtime and process protocol quickly.
+    light_seconds = float(os.environ.get("AUTORESEARCH_TEST_LIGHT_SECONDS", "0.2"))
+    code = ("import time, os, psutil\nfrom pathlib import Path\n"
+        "marker=Path('execution-count.txt')\n"
+        "count=int(marker.read_text())+1 if marker.exists() else 1\n"
+        "marker.write_text(str(count))\n"
+        "Path('parents.txt').write_text('\\n'.join(p.name() for p in psutil.Process().parents()))\n"
+        f"time.sleep({light_seconds!r})\nresult=sum([1,2,3])")
     class Fixture(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -45,7 +55,7 @@ async def test_official_full_sdk_tools_stream_resume_and_dedup(tmp_path):
             if index <= 4:
                 name, arguments = {
                     1: ("pwsh", {"command": "Write-Output forbidden"}),
-                    2: ("run_light_cpu", {"code": "result=sum([1,2,3])", "evidence_ids": []}),
+                    2: ("run_light_cpu", {"code": code, "evidence_ids": []}),
                     3: ("list_research_inputs", {"path": "", "offset": 0}),
                     4: ("read_research_input", {"relative_path": "input.csv", "offset": 0}),
                 }[index]
@@ -83,7 +93,7 @@ async def test_official_full_sdk_tools_stream_resume_and_dedup(tmp_path):
     (inputs / "input.csv").write_text("x,y\n1,2\n", encoding="utf-8")
     store = Store(tmp_path / "managed")
     project = store.create_project({"client_request_id": "native-sdk-local-fixture", "topic": "LOCAL TRANSPORT FIXTURE", "mode": "live",
-        "workspace_path": str(inputs), "team": {"n": 1}, "max_runtime_seconds": 120})
+        "workspace_path": str(inputs), "team": {"n": 1}, "max_runtime_seconds": int(light_seconds) + 120})
     project = store.start_project(project["id"])
     control = ControlSupervisor(tmp_path / "control")
     control.register_project(project["id"], project["deadline_at"])
@@ -96,14 +106,17 @@ async def test_official_full_sdk_tools_stream_resume_and_dedup(tmp_path):
         model={"model": "deepseek-flash", "base_url": f"http://127.0.0.1:{server.server_port}"},
         runtime_context={"conversation_id": conversation_id, "line_id": "line-01"})
     try:
-        result = await asyncio.wait_for(adapter.execute_turn(**arguments), timeout=75)
+        result = await asyncio.wait_for(adapter.execute_turn(**arguments), timeout=light_seconds + 75)
         assert result["candidate"]["value"] == 6
         assert len(requests) == 5
         names = {tool["name"] for tool in requests[0].get("tools", [])}
         assert {"read_research_evidence", "read_shared_memory", "send_research_message", "run_light_cpu", "list_research_inputs", "read_research_input"} <= names
         assert not ({"bash", "pwsh", "subagent", "subagent_fork", "run_code"} & names)
         assert "UNKNOWN_TOOL" in json.dumps(requests[1]) or "outside" in json.dumps(requests[1]) or "unknown tool" in json.dumps(requests[1]).lower()
-        assert "6" in json.dumps(requests[2])
+        tool_results = [block for message in requests[2]["messages"] for block in message.get("content", [])
+            if isinstance(block, dict) and block.get("type") == "tool_result"
+            and block.get("tool_use_id") == "fixture-call-2"]
+        assert tool_results and not tool_results[0].get("is_error"), tool_results
         assert "input.csv" in json.dumps(requests[3]) and "source_sha256" in json.dumps(requests[4])
         assert any(artifact.get("source_kind") == "human_input" for artifact in store.list("artifact", project["id"]))
         assert not any(event["type"] == "agent.output_delta" for event in store.events(project["id"], limit=2000))
@@ -122,7 +135,14 @@ async def test_official_full_sdk_tools_stream_resume_and_dedup(tmp_path):
         assert resumed["candidate"]["value"] == 6 and len(requests) == 6
         assert len(requests[5]["messages"]) > len(requests[0]["messages"])
         jobs = store.list("light_cpu", project["id"])
-        assert jobs and all(job["state"] == "completed" for job in jobs)
+        assert len(jobs) == 1 and jobs[0]["state"] == "completed"
+        job = jobs[0]
+        assert job["result"] == 6 and job["process_tree_exited"]
+        from pathlib import Path
+        directory = Path(job["workspace_dir"])
+        assert (directory / "execution-count.txt").read_text() == "1"
+        assert "deepseek-harness" in (directory / "parents.txt").read_text().lower()
+        assert {a["name"] for a in job["output_artifacts"]} >= {"execution-count.txt", "parents.txt"}
     finally:
         await adapter.close()
         runner.close()
@@ -133,7 +153,8 @@ async def test_official_full_sdk_tools_stream_resume_and_dedup(tmp_path):
 
 @pytest.mark.skipif(not SDK_PRESENT, reason="Optional verified official SDK/runtime unavailable")
 @pytest.mark.asyncio
-async def test_stop_during_native_model_stream_keeps_partial_message_and_kills_runtime(tmp_path):
+@pytest.mark.parametrize("stop_during", ["model_stream", "light_cpu"])
+async def test_stop_during_native_model_stream_keeps_partial_message_and_kills_runtime(tmp_path, stop_during):
     from backend.adapters.dsh import ResearchStopped
     release = threading.Event()
     class StreamingFixture(BaseHTTPRequestHandler):
@@ -150,10 +171,22 @@ async def test_stop_during_native_model_stream_keeps_partial_message_and_kills_r
                 {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
                 {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": '{"content_markdown":"actual partial output'}},
             ]
+            if stop_during == "light_cpu":
+                events[1]["content_block"] = {"type": "tool_use", "id": "cancel-light", "name": "run_light_cpu", "input": {}}
+                events[2]["delta"] = {"type": "input_json_delta", "partial_json": json.dumps({"code":
+                    "import subprocess, sys, time\nfrom pathlib import Path\n"
+                    "child=subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                    "Path('child.pid').write_text(str(child.pid))\ntime.sleep(60)", "evidence_ids": []})}
+                events.extend([
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 10}},
+                    {"type": "message_stop"},
+                ])
             try:
                 self.wfile.write("".join("event: " + event["type"] + "\ndata: " + json.dumps(event) + "\n\n" for event in events).encode())
                 self.wfile.flush()
-                release.wait(30)
+                if stop_during == "model_stream":
+                    release.wait(30)
             except (BrokenPipeError, ConnectionResetError):
                 pass
     server = ThreadingHTTPServer(("127.0.0.1", 0), StreamingFixture)
@@ -170,16 +203,40 @@ async def test_stop_during_native_model_stream_keeps_partial_message_and_kills_r
         model={"model": "deepseek-flash", "base_url": f"http://127.0.0.1:{server.server_port}"}, runtime_context={"conversation_id": "stream-cancel", "line_id": "line-01"}))
     try:
         until = time.monotonic() + 25
-        while not store.messages("stream-cancel")["items"] and time.monotonic() < until:
-            await asyncio.sleep(0.05)
-        partial = store.messages("stream-cancel")["items"]
-        assert partial and partial[0]["content_markdown"] == "actual partial output"
-        assert partial[0]["status"] == "streaming"
+        light_pid = None
+        if stop_during == "model_stream":
+            while not store.messages("stream-cancel")["items"] and time.monotonic() < until:
+                await asyncio.sleep(0.05)
+            partial = store.messages("stream-cancel")["items"]
+            assert partial and partial[0]["content_markdown"] == "actual partial output"
+            assert partial[0]["status"] == "streaming"
+        else:
+            from pathlib import Path
+            import psutil
+            while time.monotonic() < until:
+                jobs = store.list("light_cpu", project["id"])
+                if jobs and jobs[0].get("pid") and (Path(jobs[0]["workspace_dir"]) / "child.pid").exists():
+                    light_pid = jobs[0]["pid"]
+                    child_pid = int((Path(jobs[0]["workspace_dir"]) / "child.pid").read_text())
+                    break
+                await asyncio.sleep(.05)
+            assert light_pid and psutil.pid_exists(light_pid) and psutil.pid_exists(child_pid)
         control.terminate(project["id"], "human_terminate")
         with pytest.raises(ResearchStopped):
             await asyncio.wait_for(task, timeout=10)
-        final = store.messages("stream-cancel")["items"]
-        assert final[0]["content_markdown"] == "actual partial output" and final[0]["status"] == "interrupted"
+        if stop_during == "model_stream":
+            final = store.messages("stream-cancel")["items"]
+            assert final[0]["content_markdown"] == "actual partial output" and final[0]["status"] == "interrupted"
+        else:
+            until = time.monotonic() + 10
+            while time.monotonic() < until:
+                job = store.list("light_cpu", project["id"])[0]
+                if job.get("process_tree_exited") and not job.get("reconciliation_pending"):
+                    break
+                await asyncio.sleep(.05)
+            assert not psutil.pid_exists(light_pid) and not psutil.pid_exists(child_pid)
+            assert job["process_tree_exited"] and job["state"] in {"cancelled", "interrupted"}
+            assert not job.get("reconciliation_pending")
         assert not adapter.processes
         assert not control.status(project["id"])["unfinished"]
         assert not store.list("verification", project["id"])
