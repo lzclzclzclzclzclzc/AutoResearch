@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -252,6 +253,111 @@ def test_report_freezes_referenced_artifacts_and_keeps_boss_trigger_policy(busin
             assert snapshot["artifacts"][0]["artifact_id"] == artifact["id"]
             assert snapshot["artifacts"][0]["sha256"] == artifact["sha256"]
             assert s.get("task", key + ":report")["kind"] == "paper"
+
+
+def test_concurrent_project_finishes_create_only_one_fallback_paper(business):
+    s, rid, _ = business
+    ctrl = ConfirmingControl()
+    foreign = s.create_project({"topic": "Other project", "client_request_id": "foreign-paper"})
+    s.add_task(foreign["id"], "paper", {"snapshot_id": "foreign-snapshot"}, "foreign-paper")
+    decisions = ["finish-one", "finish-two"]
+    for key in decisions:
+        s.commit_boss_decision(rid, key, {"action": "finish_project",
+            "assignments": [], "request_report": False}, ctrl)
+    barrier = Barrier(2)
+    confirm = ctrl.confirm_operation
+
+    def confirm_together(*args):
+        receipt = confirm(*args)
+        # Both immutable candidates exist before either projection is applied.
+        barrier.wait(timeout=10)
+        return receipt
+
+    ctrl.confirm_operation = confirm_together
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        effects = list(pool.map(lambda key: s.apply_boss_effects(rid, key,
+            snapshot={"decision": {"source": key}}, control=ctrl), decisions))
+    papers = [task for task in s.list("task", rid) if task["kind"] == "paper"]
+    assert len(papers) == 1
+    assert papers[0]["status"] == "pending"
+    assert len(s.list("report_snapshot", rid)) == 1
+    assert sum(len(effect["task_ids"]) for effect in effects) == 1
+    assert all(line["phase"] == "completed" for line in s.lines(rid))
+    for key, effect in zip(decisions, effects):
+        assert s.apply_boss_effects(rid, key, control=ctrl) == effect
+
+
+def test_project_finish_fallback_paper_cannot_dispatch_after_stop(business):
+    s, rid, _ = business
+    ctrl = ConfirmingControl()
+    s.commit_boss_decision(rid, "finish-before-stop", {"action": "finish_project",
+        "assignments": [], "request_report": False}, ctrl)
+    confirm = ctrl.confirm_operation
+
+    def confirm_then_stop(*args):
+        receipt = confirm(*args)
+        ctrl.stopped = True
+        return receipt
+
+    ctrl.confirm_operation = confirm_then_stop
+    effect = s.apply_boss_effects(rid, "finish-before-stop", control=ctrl)
+    assert effect["dispatch_allowed"] is False
+    assert len(effect["task_ids"]) == 1
+    assert s.get("task", effect["task_ids"][0])["status"] == "cancelled"
+    assert not s.project(rid).get("finish_requested")
+
+
+def test_project_finish_report_rolls_back_then_recovers_from_confirmation(business, monkeypatch):
+    s, rid, _ = business
+    ctrl = ConfirmingControl()
+    s.commit_boss_decision(rid, "finish-crash", {"action": "finish_project",
+        "assignments": [], "request_report": False}, ctrl)
+    original = s._put
+
+    def disk_error(c, kind, object_id, data, research_id=None):
+        if kind == "task" and data.get("kind") == "paper":
+            raise OSError("Report task write failed")
+        return original(c, kind, object_id, data, research_id)
+
+    monkeypatch.setattr(s, "_put", disk_error)
+    with pytest.raises(OSError, match="Report task write failed"):
+        s.apply_boss_effects(rid, "finish-crash", control=ctrl)
+    assert not s.get("report_snapshot", "finish-crash:report")
+    assert not s.get("boss_effects", "finish-crash")
+    assert not s.project(rid).get("finish_requested")
+    assert all(line["phase"] != "completed" for line in s.lines(rid))
+    monkeypatch.setattr(s, "_put", original)
+    assert s.recover_confirmed_operations(ctrl)["applied"]
+    assert s.get("task", "finish-crash:report")["status"] == "pending"
+    assert s.project(rid)["finish_requested"]
+    assert s.recover_confirmed_operations(ctrl)["applied"] == []
+    assert len([task for task in s.list("task", rid) if task["kind"] == "paper"]) == 1
+
+
+def test_confirmed_legacy_finish_candidate_keeps_original_effects_on_recovery(business):
+    s, rid, _ = business
+    ctrl = ConfirmingControl()
+    decision = {"action": "finish_project", "assignments": [], "request_report": False}
+    s.commit_boss_decision(rid, "legacy-finish", decision, ctrl)
+    # This is the persisted pre-upgrade format: no report_if_missing policy.
+    project = s.project(rid)
+    candidate = {"decision_task_id": "legacy-finish", "generation": project["control_generation"],
+        "targets": [], "ending": [line["line_id"] for line in s.lines(rid)],
+        "action": "finish_project", "deadline_at": project["deadline_at"],
+        "report_snapshot": {"decision": decision}, "request_report": False,
+        "created_at": project["started_at"]}
+    with s.connect(True) as c:
+        operation = s._stage(c, rid, "boss_effects", "boss_effects:legacy-finish", candidate)
+    ctrl.confirm_operation(rid, operation["id"], operation["content_hash"], candidate["generation"])
+    assert s.recover_confirmed_operations(ctrl)["applied"]
+    assert s.project(rid)["finish_requested"]
+    assert not any(task["kind"] == "paper" for task in s.list("task", rid))
+    assert not s.list("report_snapshot", rid)
+    with s.connect() as c:
+        saved = c.execute("SELECT payload,content_hash FROM business_operations WHERE id=?",
+            (operation["id"],)).fetchone()
+    assert saved["payload"] == operation["payload"]
+    assert saved["content_hash"] == operation["content_hash"]
 
 
 def test_boss_effect_projection_transaction_rolls_back_and_recovers(business, monkeypatch):

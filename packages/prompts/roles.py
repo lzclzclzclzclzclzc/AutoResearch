@@ -90,6 +90,7 @@ CURRENT_ROLES[Role.BOSS] += (
     " report 仅生成阶段报告；审议提交来源 line_id 且该线为 waiting_boss 时，必须明确该线的 "
     "research（继续）、change_direction（新 objective）或 finish_line（结束）处置，"
     "也可明确 finish_lines 或 finish_project。需要同时报告时使用 dispatch.operations 添加 report；"
+    "finish_project 时若本项目从未创建过 Paper 任务，系统会自动补建一次报告任务并等待其完成；已有 Paper 任务时不重复补建。"
     "不能以仅报告或正文声称完成代替研究线处置。")
 
 DISCUSSION = """本次使用 discussion_protocol=2。普通讨论按程序提供的固定成员顺序继续，阅读全体成员的实际发言，直接表达观点、问题、论据与完整方案。

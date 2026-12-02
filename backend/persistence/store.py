@@ -1528,6 +1528,7 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
                 candidate = {"decision_task_id": decision_task_id, "generation": project["control_generation"],
                     "targets": targets, "ending": ending, "action": action, "deadline_at": project.get("deadline_at"),
                     "report_snapshot": snapshot if snapshot is not None else {"decision": decision},
+                    "report_if_missing": action == "finish_project",
                     "request_report": bool(decision.get("request_report")), "created_at": now()}
                 operation = self._stage(c, research_id, "boss_effects", key, candidate)
         if control is None:
@@ -1581,7 +1582,14 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
                             "cycle_id": cycle_id, "completed_verify_rounds": 0}, line_id=identity, cycle_id=cycle_id)
                 task(cycle_id + ":line", "line", {"line_id": identity, "cycle_id": cycle_id, "direction_epoch": cycle["direction_epoch"]})
                 cycles.append(cycle_id)
-            if candidate["request_report"]:
+            request_report = candidate["request_report"]
+            if not request_report and candidate.get("report_if_missing", False):
+                # Check and create in this write transaction so concurrent finish
+                # decisions cannot each dispatch a first Paper. Any prior task counts.
+                request_report = c.execute(
+                    "SELECT 1 FROM documents WHERE kind='task' AND research_id=? "
+                    "AND json_extract(data,'$.kind')='paper' LIMIT 1", (research_id,)).fetchone() is None
+            if request_report:
                 from backend.persistence.reporting import report_artifacts
                 snapshot_id = decision_task_id + ":report"
                 frozen = candidate["report_snapshot"]

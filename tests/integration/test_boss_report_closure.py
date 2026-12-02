@@ -1,4 +1,6 @@
 """A submitted line needs an explicit scientific disposition before reporting."""
+import asyncio
+
 import pytest
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
@@ -226,3 +228,84 @@ async def test_stage_reports_remain_valid_for_global_and_active_line_contexts(sc
     assert decision["operations"] == [{"operation": "report"}]
     assert not store.get("line", f"{rid}:line-02").get("finish_requested")
     assert len([item for item in store.list("task", rid) if item["kind"] == "paper"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_finish_project_without_prior_paper_creates_executable_report_once(scene, monkeypatch):
+    runtime, task, context = scene
+    store, rid = runtime.store, task["research_id"]
+    discussion = {"protocol_version": 2, "next_step": "finish_project",
+        "final_output": {"content_markdown": "Research is complete"}}
+    await runtime.apply_discussion_boss(task, discussion, context)
+    reports = [item for item in store.list("task", rid) if item["kind"] == "paper"]
+    assert len(reports) == 1
+    paper = reports[0]
+    assert paper["status"] == "pending"
+    assert all(line["phase"] == "completed" for line in store.lines(rid))
+    assert store.project(rid)["status"] == "running"
+    frozen = store.get("report_snapshot", paper["payload"]["snapshot_id"])
+    assert frozen["snapshot"]["submission"]["id"] == context["submission"]["id"]
+    assert frozen["snapshot"]["submissions"] == [context["submission"]]
+    assert frozen["snapshot"]["decision"]["next_step"] == "finish_project"
+    await runtime.apply_discussion_boss(task, discussion, context)
+    assert [item["id"] for item in store.list("task", rid) if item["kind"] == "paper"] == [paper["id"]]
+    # Only Paper remains: exercise the actual worker completion gate and the
+    # real Paper publication path, using the demo model and in-process control.
+    from backend.runtime import worker
+    for other in store.list("task", rid):
+        if other["id"] != paper["id"]:
+            store.finish_task(other["id"])
+    started, release = asyncio.Event(), asyncio.Event()
+    write_paper = ResearchEngine.paper
+
+    async def held_paper(engine, task):
+        started.set()
+        await release.wait()
+        return await write_paper(engine, task)
+
+    monkeypatch.setattr(ResearchEngine, "paper", held_paper)
+    monkeypatch.setattr("backend.runtime.control.ControlClient", lambda _: runtime.control)
+    monkeypatch.setattr("backend.runtime.runner.RunnerClient", lambda _: None)
+    monkeypatch.setattr(worker.signal, "signal", lambda *args: None)
+    running = asyncio.create_task(worker.run_worker(store.data_dir, "unused", "unused"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        assert store.get("task", paper["id"])["status"] == "running"
+        assert store.project(rid)["status"] == "running"
+        assert not store.list("report", rid)
+        release.set()
+
+        async def completed():
+            while store.project(rid)["status"] != "completed":
+                await asyncio.sleep(0.05)
+
+        await asyncio.wait_for(completed(), timeout=10)
+        published = store.get("report", paper["id"])
+        assert published["status"] == "completed"
+        assert published["snapshot_id"] == frozen["id"]
+        assert store.artifact(published["artifact_id"])
+        assert store.get("task", paper["id"])["status"] == "completed"
+    finally:
+        release.set()
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["pending", "running", "completed", "failed",
+    "cancelled", "retry_wait", "waiting_recovery"])
+async def test_finish_project_does_not_repeat_a_previously_requested_paper(scene, status):
+    runtime, task, context = scene
+    store, rid = runtime.store, task["research_id"]
+    stage_task = {**task, "id": "earlier-stage-report", "payload": {}}
+    await runtime.apply_discussion_boss(stage_task, {"protocol_version": 2, "next_step": "report",
+        "final_output": {"content_markdown": "Stage report"}},
+        {"research_id": rid, "lines": store.lines(rid)})
+    prior = next(item for item in store.list("task", rid) if item["kind"] == "paper")
+    store.patch("task", prior["id"], status=status)
+    await runtime.apply_discussion_boss(task, {"protocol_version": 2, "next_step": "finish_project",
+        "final_output": {"content_markdown": "Research is complete"}}, context)
+    reports = [item for item in store.list("task", rid) if item["kind"] == "paper"]
+    assert len(reports) == 1
+    assert reports[0]["id"] == prior["id"]
+    assert len(store.list("report_snapshot", rid)) == 1
