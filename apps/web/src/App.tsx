@@ -1,14 +1,18 @@
-import { Suspense, lazy, useEffect, useState } from 'react';
+import { Suspense, lazy, useEffect, useLayoutEffect, useState } from 'react';
 import { NavLink, Link, Route, Routes, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Activity, ArrowUpRight, ChevronRight, Cpu, FlaskConical, FolderOpen, Menu, Network, Plus, Settings2, X } from 'lucide-react';
+import { Activity, ArrowUpRight, ChevronRight, Cpu, FlaskConical, FolderOpen, Menu, Moon, Network, Plus, Settings2, Sun, X } from 'lucide-react';
 import { api, items } from './api';
 import Home from './Home';
 const Settings = lazy(() => import('./Settings'));
 const Workspace = lazy(() => import('./Workspace'));
 const NewResearch = lazy(() => import('./NewResearch'));
 
-export function Mark() { return <img src="/mark.svg" alt="" width="29" height="29" />; }
+export function Mark() { return <svg className="brand-mark" aria-hidden="true" width="29" height="29" viewBox="0 0 32 32"><g fill="none" stroke="var(--accent)" strokeWidth="2.2"><path d="M16 5v9M7 25l9-11 9 11M7 25h18"/><circle cx="16" cy="5" r="3" fill="var(--surface)"/><circle cx="7" cy="25" r="3" fill="var(--surface)"/><circle cx="25" cy="25" r="3" fill="var(--surface)"/></g></svg>; }
+function ThemeToggle({ dark, onToggle }: { dark: boolean; onToggle: () => void }) {
+  const label = dark ? '切换到浅色模式' : '切换到深色模式';
+  return <button type="button" className="icon-button theme-toggle" aria-label="深色模式" aria-pressed={dark} title={label} onClick={onToggle}>{dark ? <Sun size={18} aria-hidden="true"/> : <Moon size={18} aria-hidden="true"/>}</button>;
+}
 export function Status({ value }: { value?: string }) {
   const labels: Record<string, string> = { running: '运行中', completed: '已完成', blocked: '需要处理', terminated: '已终止', terminating: '正在终止', paused: '已暂停', queued: '排队中', created: '待启动', failed: '失败', quarantined: '已隔离' };
   return <span className={`status status-${value}`}><i />{labels[value || ''] || value || '待命'}</span>;
@@ -21,13 +25,25 @@ export function ErrorNotice({ error, retry }: { error: unknown; retry?: () => vo
 
 export default function App() {
   const [open, setOpen] = useState(false);
+  const [theme, setTheme] = useState(() => document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light');
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = theme;
+    root.style.colorScheme = theme;
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(root).getPropertyValue('--ground').trim());
+  }, [theme]);
+  const toggleTheme = () => {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    try { localStorage.setItem('autoresearch:theme', next); } catch { /* Switching still works without storage. */ }
+  };
   const location = useLocation();
   useEffect(() => { window.scrollTo({ top: 0, left: 0, behavior: 'instant' }); }, [location.pathname]);
   const health = useQuery({ queryKey: ['health'], queryFn: () => api('/api/health'), refetchInterval: 15000 });
   const projects = useQuery({ queryKey: ['projects'], queryFn: () => api('/api/research'), refetchInterval: 5000 });
   const active = items(projects.data).filter(p => ['running', 'queued', 'paused', 'blocked'].includes(p.status)).length;
   return <div className="app-shell">
-    <div className="mobile-header"><button className="icon-button" aria-label="打开导航" onClick={() => setOpen(!open)}>{open ? <X size={20} /> : <Menu size={20} />}</button><Link to="/" className="brand"><Mark />AutoResearch</Link><Link to="/research/new" className="icon-button" aria-label="新建研究"><Plus size={20}/></Link></div>
+    <div className="mobile-header"><button className="icon-button" aria-label="打开导航" onClick={() => setOpen(!open)}>{open ? <X size={20} /> : <Menu size={20} />}</button><Link to="/" className="brand"><Mark />AutoResearch</Link><div className="mobile-header-actions"><Link to="/research/new" className="icon-button" aria-label="新建研究"><Plus size={20}/></Link><ThemeToggle dark={theme === 'dark'} onToggle={toggleTheme}/></div></div>
     <aside className={`sidebar ${open ? 'is-open' : ''}`}>
       <Link className="brand" to="/" onClick={() => setOpen(false)}><Mark /><span>AutoResearch<span className="brand-sub">本机科研工作空间</span></span></Link>
       <Link to="/research/new" className="new-research" onClick={() => setOpen(false)}><Plus size={16} />新建研究<span>↗</span></Link>
@@ -44,7 +60,7 @@ export default function App() {
       </div>
     </aside>
     <div className="main-frame">
-      <div className="topbar"><div className="breadcrumb"><FlaskConical size={15} /><span>工作空间</span><ChevronRight size={13}/><span>{location.pathname.includes('settings') ? '配置' : location.pathname.includes('/research/') ? '研究' : '全部研究'}</span></div><span className="local-badge"><span/>Local workspace</span></div>
+      <div className="topbar"><div className="breadcrumb"><FlaskConical size={15} /><span>工作空间</span><ChevronRight size={13}/><span>{location.pathname.includes('settings') ? '配置' : location.pathname.includes('/research/') ? '研究' : '全部研究'}</span></div><div className="topbar-actions"><span className="local-badge"><span/>Local workspace</span><ThemeToggle dark={theme === 'dark'} onToggle={toggleTheme}/></div></div>
       <main className="sheet">
         <Suspense fallback={<div className="page"><div className="loading-rows" aria-label="页面加载中"><span/><span/></div></div>}><Routes>
           <Route path="/" element={<Home />} />
