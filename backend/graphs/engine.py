@@ -27,6 +27,9 @@ from packages.contracts.research import (BossDecision, ExperimentSpec, Implement
 from packages.prompts.roles import VERSION, role_prompt, discussion_prompt
 
 
+IMPLEMENTATION_MONITOR_INTERVAL_SECONDS = 60
+
+
 def god_prompt_context(sections):
     """A bounded prompt projection; the immutable snapshot remains complete."""
     manifest, references = [], set()
@@ -1362,7 +1365,8 @@ class ResearchEngine:
                     monitor_task = None
                     last_monitor = asyncio.get_running_loop().time()
                 if (monitor_task is None and not line.get("finish_requested") and current_project["status"] == "running"
-                        and run.get("state") == "running" and asyncio.get_running_loop().time() - last_monitor >= 5):
+                        and run.get("state") == "running"
+                        and asyncio.get_running_loop().time() - last_monitor >= IMPLEMENTATION_MONITOR_INTERVAL_SECONDS):
                     monitor_task = asyncio.create_task(self.monitor_run(state, run))
         finally:
             if monitor_task is not None:

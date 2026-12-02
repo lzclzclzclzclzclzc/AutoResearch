@@ -85,6 +85,7 @@ async def test_monitor_cancellation_records_its_reason_and_confirms_child_exit(t
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["completed", "execution_failed", "early_stopped", "unknown", "external_cancel"])
 async def test_experiment_cleanup_tags_only_observed_experiment_completion(tmp_path, monkeypatch, outcome):
+    monkeypatch.setattr("backend.graphs.engine.IMPLEMENTATION_MONITOR_INTERVAL_SECONDS", 0.01)
     store = Store(tmp_path)
     project = store.start_project(store.create_project({
         "topic": "Monitor lifecycle", "mode": "demo", "client_request_id": "monitor-lifecycle",
