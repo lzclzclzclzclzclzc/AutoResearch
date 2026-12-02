@@ -1,13 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.metadata
 import json
 import os
 import sys
-import shutil
-import subprocess
-from functools import lru_cache
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,20 +14,30 @@ import psutil
 from packages.contracts.research import digest
 from backend.adapters.provider_endpoints import messages_base_url
 from backend.adapters.token_limits import output_tokens, truncated_output_error
+from backend.adapters.runtime_diagnostics import PHASES, diagnostic_message, exception_diagnostics, safe_text, sanitize_diagnostics
+from backend.adapters.runtime_resolution import runtime_availability
 from backend.persistence.resilience import is_storage_busy
 from backend.runtime.recovery import execution_process_exited
 
 
 class RuntimeBlocked(RuntimeError):
-    def __init__(self, code: str, message: str, *, http_status=None, provider_error_code=None):
+    def __init__(self, code: str, message: str, *, http_status=None, provider_error_code=None, diagnostics=None):
         super().__init__(message)
         self.code = code
         self.http_status = http_status
         self.provider_error_code = provider_error_code
+        self.diagnostics = diagnostics or {}
 
 
 class ResearchStopped(RuntimeError):
     pass
+
+
+async def _read_stderr_tail(stream, tail):
+    """Drain continuously without retaining unbounded native stderr in memory."""
+    while chunk := await stream.read(4096):
+        tail.extend(chunk)
+        del tail[:-16384]
 
 
 def parse_final_object(response, schema, *, finish_reason, record_repair, validate_repaired=None):
@@ -68,44 +74,6 @@ def parse_final_object(response, schema, *, finish_reason, record_repair, valida
         audit["adopted"] = True
         record_repair(audit)
         return result
-
-
-@lru_cache(maxsize=8)
-def _external_runtime(path):
-    resolved = Path(path).expanduser().resolve()
-    if not resolved.is_file():
-        return None
-    try:
-        result = subprocess.run([str(resolved), "--version"], capture_output=True, text=True, timeout=10,
-            creationflags=0x08000000 if os.name == "nt" else 0)
-        if result.returncode == 0 and result.stdout.strip() == "0.2.1-rc.2":
-            return str(resolved)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return None
-
-
-def runtime_availability():
-    try:
-        sdk = importlib.metadata.version("deepseek-harness-sdk")
-    except importlib.metadata.PackageNotFoundError:
-        return {"available": False, "code": "dsh_sdk_missing", "message": "未安装官方 deepseek-harness-sdk；真实研究被阻止"}
-    if sdk != "0.2.1rc2":
-        return {"available": False, "code": "dsh_version_unverified", "message": "角色工具策略仅核验 SDK/runtime 0.2.1rc2"}
-    explicit = os.environ.get("AUTORESEARCH_DSH_BIN")
-    if explicit:
-        executable = _external_runtime(explicit)
-        if not executable:
-            return {"available": False, "code": "dsh_runtime_version_mismatch", "message": "指定的官方 DSH 可执行文件不是锁定的 0.2.1-rc.2 版本"}
-        return {"available": True, "sdk_version": sdk, "runtime_version": sdk, "runtime_source": "explicit_official_cli",
-                "dsh_bin": executable, "profile": "sdk"}
-    try:
-        runtime = importlib.metadata.version("deepseek-harness-runtime-bin")
-    except importlib.metadata.PackageNotFoundError:
-        return {"available": False, "code": "dsh_runtime_missing", "message": "未安装匹配的原生 runtime；也可以通过 AUTORESEARCH_DSH_BIN 显式选择已安装且匹配版本的官方 CLI"}
-    if runtime != sdk:
-        return {"available": False, "code": "dsh_version_mismatch", "message": "DSH SDK 与 runtime 版本不匹配"}
-    return {"available": True, "sdk_version": sdk, "runtime_version": runtime, "runtime_source": "bundled_native", "profile": "sdk"}
 
 
 def kill_tree(pid: int, *, receipt: dict | None = None) -> bool:
@@ -181,12 +149,98 @@ class DshRuntimeAdapter:
         self.semaphore = asyncio.Semaphore(concurrency) if concurrency is not None else None
         self.locks: dict[str, asyncio.Lock] = {}
         self.processes: dict[str, asyncio.subprocess.Process] = {}
+        self.runtime_jobs = {}
+        self.attached_jobs = set()
+        self.exit_checks = {}
         self.runner, self.gateway = runner, None
         self.project_semaphores = {}
         self.provider_semaphores = {}
 
     def availability(self):
         return runtime_availability()
+
+    def _saved_exit_evidence(self, execution_id):
+        try:
+            return self.get_execution(execution_id) or {}
+        except Exception as error:
+            if not is_storage_busy(error):
+                raise
+            # Process cleanup and the independent Control receipt must remain
+            # available while the business ledger is temporarily locked.
+            return {}
+
+    async def _confirm_owner_exit(self, execution_id, proc, receipt, *, never_started=False):
+        current = self._saved_exit_evidence(execution_id)
+        if current.get("exit_confirmed") is True or current.get("exit_reconciled") is True:
+            if current.get("exit_receipt"):
+                receipt["exit_receipt"] = current["exit_receipt"]
+            return True
+        check = self.exit_checks.get(execution_id)
+        if check is None:
+            async def collect():
+                evidence = {}
+                confirmed = await self._collect_owner_exit(execution_id, proc, evidence, never_started=never_started)
+                return confirmed, evidence
+            check = asyncio.create_task(collect())
+            self.exit_checks[execution_id] = check
+        try:
+            # Cancellation and the active turn share the same OS observation.
+            # A cancelled waiter must not cancel the process cleanup itself.
+            confirmed, evidence = await asyncio.shield(check)
+            receipt.update(evidence)
+            if not confirmed:
+                current = self._saved_exit_evidence(execution_id)
+                confirmed = current.get("exit_confirmed") is True or current.get("exit_reconciled") is True
+                if confirmed and current.get("exit_receipt"):
+                    receipt["exit_receipt"] = current["exit_receipt"]
+            return confirmed
+        finally:
+            # Failed observations may be retried. Successful evidence stays
+            # available until it has been persisted and the Job is released.
+            if check.done() and (check.cancelled() or check.exception() is not None or not check.result()[0]):
+                if self.exit_checks.get(execution_id) is check:
+                    self.exit_checks.pop(execution_id, None)
+
+    async def _collect_owner_exit(self, execution_id, proc, receipt, *, never_started=False):
+        job = self.runtime_jobs.get(execution_id)
+        if job is not None and execution_id in self.attached_jobs:
+            # The parent retains this Job even after the owner vanishes. Unlike
+            # a late process-tree snapshot, it still contains orphan descendants.
+            empty = await asyncio.to_thread(job.terminate, timeout=3)
+            try:
+                await asyncio.wait_for(proc.wait(), 3)
+            except asyncio.TimeoutError:
+                return False
+            # terminate() has already proved zero members while holding its
+            # handle lock. Do not query a handle another cleanup may release.
+            if empty:
+                receipt["exit_receipt"] = {"kind": "windows_job", "execution_attempt_id": execution_id,
+                    "active_processes": 0, "owner_exit_code": proc.returncode}
+                return True
+            return False
+        if never_started:
+            try:
+                await asyncio.wait_for(proc.wait(), 3)
+            except asyncio.TimeoutError:
+                return False
+            receipt["exit_receipt"] = {"kind": "runtime_never_started", "execution_attempt_id": execution_id,
+                "owner_exit_code": proc.returncode}
+            return True
+        return await asyncio.to_thread(kill_tree, proc.pid, receipt=receipt)
+
+    def _release_runtime_job(self, execution_id):
+        check = self.exit_checks.get(execution_id)
+        if check is not None and not check.done():
+            check.add_done_callback(lambda _: self._release_runtime_job(execution_id))
+            return
+        job = self.runtime_jobs.pop(execution_id, None)
+        self.attached_jobs.discard(execution_id)
+        if job is not None:
+            job.close()
+        if check is not None:
+            current = self._saved_exit_evidence(execution_id)
+            if current.get("exit_confirmed") is True or current.get("exit_reconciled") is True:
+                self.exit_checks.pop(execution_id, None)
 
     def ensure_session(self, research_id, agent_id, direction_epoch=1, profile_version="1"):
         machine = agent_id == "organizer"
@@ -306,12 +360,14 @@ class DshRuntimeAdapter:
                 if execution.get("status") not in {"registered", "running", "unknown"}:
                     if execution.get("exit_confirmed") or execution.get("exit_reconciled"):
                         self.processes.pop(execution_id, None)
+                        self._release_runtime_job(execution_id)
                     continue
                 if not execution_process_exited(execution):
                     raise RuntimeBlocked("execution_unknown", "同一 DSH 会话的旧执行尚未确认退出，等待回执后继续")
                 await asyncio.to_thread(self.control.complete_execution, execution_id)
                 self.store.patch("execution", execution["id"], status="interrupted", exit_reconciled=True, exit_confirmed=True)
                 self.processes.pop(execution_id, None)
+                self._release_runtime_job(execution_id)
             # The preceding owner may have saved history while this turn waited
             # for the session lock. Choose start/resume from the admitted state.
             session = self.ensure_session(research_id, agent_id, direction_epoch)
@@ -335,17 +391,36 @@ class DshRuntimeAdapter:
             env["PYTHONIOENCODING"] = "utf-8"
             kwargs = {"creationflags": 0x08000000} if os.name == "nt" else {"start_new_session": True}
             try:
+                if os.name == "nt":
+                    from backend.adapters.runtime_job import RuntimeJob
+                    self.runtime_jobs[execution_id] = RuntimeJob()
                 proc = await asyncio.create_subprocess_exec(sys.executable, "-m", "backend.adapters.sdk_child",
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                     cwd=str(Path(__file__).resolve().parents[2]), env=env, **kwargs)
-            except BaseException:
+            except BaseException as error:
+                self._release_runtime_job(execution_id)
                 await asyncio.to_thread(self.control.complete_execution, execution_id)
-                self.store.patch("execution", logical_key, status="failed", error_code="runtime_owner_start_failed")
+                details = exception_diagnostics(error, "spawn_owner", (secret, prompt))
+                details.update(execution_attempt_id=execution_id, session_id=session["session_id"])
+                failure = {"code": "runtime_owner_start_failed",
+                    "message": diagnostic_message("SDK 子进程启动失败。", details), "diagnostics": details}
+                self.store.patch("execution", logical_key, status="failed", error_code=failure["code"],
+                    error_message=failure["message"], error=failure, exit_confirmed=True,
+                    completed_at=datetime.now(timezone.utc).isoformat())
+                self.store.emit(research_id, "agent.failed", {**failure, "mode": "live",
+                    "execution_attempt_id": execution_id, "exit_confirmed": True},
+                    agent_id=agent_id, execution_id=execution_id, task_id=task_id)
                 raise
             self.processes[execution_id] = proc
             exit_confirmed = False
             capability = None
             turn_completed = False
+            runtime_phase = "register_owner"
+            runtime_start_sent = False
+            never_started = False
+            exit_receipt = {}
+            stderr_tail = bytearray()
+            stderr_task = asyncio.create_task(_read_stderr_tail(proc.stderr, stderr_tail))
             try:
                 await asyncio.to_thread(self.control.register_process, research_id, execution_id, proc.pid,
                     psutil.Process(proc.pid).create_time(), "agent", control_generation=generation)
@@ -361,6 +436,9 @@ class DshRuntimeAdapter:
                     "model": (model or {}).get("model", (model or {}).get("model_id", "deepseek-flash")),
                     "base_url": messages_base_url((model or {}).get("base_url"))}
                 payload["dsh_bin"] = available.get("dsh_bin")
+                payload.update(runtime_protocol=1, execution_attempt_id=execution_id)
+                if execution_id in self.runtime_jobs:
+                    payload["runtime_job_name"] = self.runtime_jobs[execution_id].name
                 if self.runner is None:
                     raise RuntimeBlocked("tool_gateway_missing", "未绑定科研工具网关，拒绝启动真实 Harness")
                 if self.gateway is None:
@@ -381,13 +459,12 @@ class DshRuntimeAdapter:
                     auxiliary=private_score,
                     has_inputs=bool(project.get("workspace_path")),
                     plugin_entry=str(Path(__file__).resolve().parents[2] / "packages" / "dsh-plugin-research" / "index.js"))
+                runtime_phase = "send_payload"
                 proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode())
                 await proc.stdin.drain()
-                proc.stdin.close()
                 final = None
                 offset = 0
                 message_reader = RuntimeMessageReader(proc.stdout)
-                stderr_task = asyncio.create_task(proc.stderr.read())
                 while True:
                     try:
                         line = await asyncio.wait_for(message_reader.readline(), 0.4)
@@ -405,6 +482,35 @@ class DshRuntimeAdapter:
                         item = json.loads(redact(line.decode("utf-8").replace(capability, "[CAPABILITY]"), secret))
                     except json.JSONDecodeError:
                         continue
+                    if item.get("type") == "runtime_ready":
+                        if item.get("execution_attempt_id") != execution_id or runtime_start_sent:
+                            raise RuntimeBlocked("runtime_protocol_error", "SDK 启动握手身份无效")
+                        job = self.runtime_jobs.get(execution_id)
+                        if job is not None:
+                            if job.active_processes() < 1:
+                                raise RuntimeBlocked("runtime_containment_failed", "SDK 未加入受监督进程容器")
+                            self.attached_jobs.add(execution_id)
+                            # Persist before authorizing native startup. A later
+                            # Worker can independently query this exact Job even
+                            # if its original owner PID is no longer discoverable.
+                            self.store.patch("execution", logical_key, runtime_containment={
+                                "kind": "windows_job", "name": job.name})
+                        if not await asyncio.to_thread(self.control.allows_progress, research_id, generation):
+                            raise ResearchStopped("研究已停止，不启动原生运行时")
+                        # Set before sending: a partial/broken write can still
+                        # have delivered authorization, so it cannot prove no start.
+                        runtime_start_sent = True
+                        proc.stdin.write((json.dumps({"type": "runtime_start", "execution_attempt_id": execution_id}) + "\n").encode())
+                        await proc.stdin.drain()
+                        proc.stdin.close()
+                        continue
+                    if item.get("type") == "runtime_phase":
+                        if isinstance(item.get("phase"), str) and item["phase"] in PHASES:
+                            runtime_phase = item["phase"]
+                        continue
+                    if item.get("type") == "error" and item.get("diagnostics"):
+                        item["diagnostics"] = sanitize_diagnostics(item["diagnostics"], (secret, capability, prompt))
+                        item["message"] = safe_text(item.get("message"), (secret, capability, prompt))
                     # Keep the SDK payload; committed tools also drive the live conversation.
                     from backend.persistence.event_views import tool_event_type
                     self.store.emit(research_id, tool_event_type(item), {"execution_attempt_id": execution_id,
@@ -417,13 +523,21 @@ class DshRuntimeAdapter:
                     if item.get("type") == "result":
                         final = item
                     if item.get("type") == "error":
+                        never_started = (not runtime_start_sent and item.get("runtime_never_started") is True
+                            and item.get("execution_attempt_id") == execution_id)
                         if not await asyncio.to_thread(self.control.allows_progress, research_id, generation):
                             raise ResearchStopped("研究终止后到达的运行时错误只归档")
                         raise RuntimeBlocked(item.get("code", "dsh_error"), item.get("message", "Harness 执行失败"),
-                            http_status=item.get("http_status"), provider_error_code=item.get("provider_error_code"))
+                            http_status=item.get("http_status"), provider_error_code=item.get("provider_error_code"),
+                            diagnostics=item.get("diagnostics"))
                 await proc.wait()
-                exit_confirmed = True
-                await stderr_task
+                if execution_id in self.attached_jobs:
+                    exit_confirmed = await self._confirm_owner_exit(execution_id, proc, exit_receipt)
+                    if not exit_confirmed:
+                        raise RuntimeBlocked("execution_unknown", "SDK 后代进程退出尚未确认")
+                else:
+                    exit_confirmed = True
+                await asyncio.shield(stderr_task)
                 if not final or proc.returncode:
                     if not await asyncio.to_thread(self.control.allows_progress, research_id, generation):
                         raise ResearchStopped("研究已终止，Harness 进程已退出")
@@ -443,24 +557,43 @@ class DshRuntimeAdapter:
                 message_id = self.gateway.last_message(capability) if capability else None
                 self.store.complete_model_turn(logical_key, result, session_id=session["id"],
                     fields={"finish_reason": final.get("finish_reason"), "message_id": message_id,
-                        "actual_model": final.get("actual_model", "unknown")},
+                        "actual_model": final.get("actual_model", "unknown"), "exit_confirmed": True, **exit_receipt},
                     payload={"mode": "live", "execution_attempt_id": execution_id, "finish_reason": final.get("finish_reason")})
                 turn_completed = True
                 return result
             except BaseException as error:
-                cleanup_receipt = {}
+                cleanup_receipt = dict(exit_receipt)
                 if not exit_confirmed:
                     try:
-                        exit_confirmed = await asyncio.to_thread(kill_tree, proc.pid, receipt=cleanup_receipt)
+                        exit_confirmed = await self._confirm_owner_exit(execution_id, proc, cleanup_receipt,
+                            never_started=never_started)
                     except (psutil.Error, OSError):
                         exit_confirmed = False
                 cancelled = isinstance(error, (ResearchStopped, asyncio.CancelledError))
                 monitor_finished = (isinstance(error, asyncio.CancelledError)
                     and error.args == ("monitor_run_finished",)
                     and role == "implementation" and turn_id.startswith("monitor-"))
+                # Cleanup has yielded to the reader. Use the available tail here
+                # without another cancellation point before failure persistence.
+                private = (secret, capability, prompt)
+                details = sanitize_diagnostics(getattr(error, "diagnostics", None), private)
+                if not details and not cancelled:
+                    details = exception_diagnostics(error, runtime_phase, private)
+                details.setdefault("phase", runtime_phase)
+                details.update(execution_attempt_id=execution_id, session_id=session["session_id"])
+                if proc.returncode is not None:
+                    details["owner_exit_code"] = proc.returncode
+                if stderr_tail:
+                    owner_stderr = safe_text(bytes(stderr_tail), private, tail=True)
+                    details["stderr_tail"] = safe_text(details.get("stderr_tail", "") + "\n" + owner_stderr, private, tail=True)
+                if isinstance(error, RuntimeBlocked):
+                    error.diagnostics = details
+                    if error.code in {"dsh_runtime_error", "dsh_interrupted"} and "阶段：" not in str(error):
+                        error.args = (diagnostic_message(str(error), details),)
                 safe_error = {"code": getattr(error, "code", type(error).__name__),
-                    "message": str(error) if isinstance(error, RuntimeBlocked) else "本次执行已取消，已保留已有内容。" if cancelled else "DSH 运行失败，请检查本地运行时。",
-                    "http_status": getattr(error, "http_status", None), "provider_error_code": getattr(error, "provider_error_code", None)}
+                    "message": safe_text(str(error), private) if isinstance(error, RuntimeBlocked) else "本次执行已取消，已保留已有内容。" if cancelled else diagnostic_message("DSH 运行时异常。", details),
+                    "http_status": getattr(error, "http_status", None), "provider_error_code": getattr(error, "provider_error_code", None),
+                    "diagnostics": details}
                 if monitor_finished:
                     safe_error.update(code="monitor_run_finished", cancellation_reason="experiment_finished",
                         message="实验已结束，进度监控已停止。" if exit_confirmed else "实验已结束，正在确认进度监控退出。")
@@ -481,11 +614,16 @@ class DshRuntimeAdapter:
                     print(json.dumps({"event": "agent.failure_persistence_deferred", "code": "storage_busy",
                         "execution_id": execution_id, "exit_confirmed": exit_confirmed}), flush=True)
                 if not exit_confirmed and not cancelled and isinstance(error, Exception):
-                    raise RuntimeBlocked("execution_unknown", "DSH 执行退出尚未确认，保留原错误并等待退出回执后自动重试") from error
+                    raise RuntimeBlocked("execution_unknown", "DSH 执行退出尚未确认，保留原错误并等待退出回执后自动重试", diagnostics=details) from error
                 raise
             finally:
+                if proc.stdin and not proc.stdin.is_closing():
+                    proc.stdin.close()
+                if not stderr_task.done():
+                    stderr_task.cancel()
                 if exit_confirmed:
                     self.processes.pop(execution_id, None)
+                    self._release_runtime_job(execution_id)
                 if capability and self.gateway:
                     try:
                         self.gateway.revoke(capability, interrupted=not turn_completed)
@@ -502,6 +640,7 @@ class DshRuntimeAdapter:
                         await asyncio.to_thread(self.control.complete_execution, execution_id)
                 except Exception:
                     pass
+                await asyncio.gather(stderr_task, return_exceptions=True)
 
     def get_execution(self, execution_id):
         return next((e for e in self.store.list("execution") if e.get("execution_attempt_id") == execution_id), None)
@@ -517,11 +656,14 @@ class DshRuntimeAdapter:
             return {"execution_id": execution_id, "exit_confirmed": False}
         if execution.get("status") in {"completed", "failed", "interrupted"} and execution.get("exit_confirmed") is not False:
             self.processes.pop(execution_id, None)
+            self._release_runtime_job(execution_id)
             return {"execution_id": execution_id, "exit_confirmed": True}
         receipt = {}
         confirmed = execution_process_exited(execution)
         try:
-            if not confirmed and execution.get("process_tree_complete"):
+            if not confirmed and proc and execution_id in self.attached_jobs:
+                confirmed = await self._confirm_owner_exit(execution_id, proc, receipt)
+            elif not confirmed and execution.get("process_tree_complete"):
                 from backend.runtime.processes import terminate_identity
                 identities = list(execution.get("process_tree") or [])
                 if execution.get("pid"):
@@ -550,6 +692,7 @@ class DshRuntimeAdapter:
             if confirmed:
                 await asyncio.to_thread(self.control.complete_execution, execution_id)
                 self.processes.pop(execution_id, None)
+                self._release_runtime_job(execution_id)
         return {"execution_id": execution_id, "exit_confirmed": confirmed}
 
     def export_session(self, session_id):
@@ -567,3 +710,5 @@ class DshRuntimeAdapter:
                 pass
         if self.gateway:
             await asyncio.to_thread(self.gateway.close)
+        for execution_id in list(self.runtime_jobs):
+            self._release_runtime_job(execution_id)

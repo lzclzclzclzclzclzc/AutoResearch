@@ -17,7 +17,19 @@ def execution_process_exited(execution, *, control_finished=False):
     """
     if execution.get("exit_confirmed") is True or execution.get("exit_reconciled") is True:
         return True
-    if not execution.get("process_tree_complete") and not control_finished:
+    containment = execution.get("runtime_containment") or {}
+    if containment.get("kind") == "windows_job":
+        # A late root snapshot or Control receipt cannot supersede positive
+        # evidence that this Job still owns a native descendant.
+        if not execution.get("pid"):
+            return False
+        try:
+            from backend.adapters.runtime_job import runtime_job_exited
+            if not runtime_job_exited(containment.get("name")):
+                return False
+        except (OSError, RuntimeError, ValueError, TypeError):
+            return False
+    elif not execution.get("process_tree_complete") and not control_finished:
         return False
     identities = list(execution.get("process_tree") or [])
     if execution.get("pid"):
@@ -37,8 +49,13 @@ def execution_process_exited(execution, *, control_finished=False):
     return True
 
 
-def retryable_failure(error):
+def retryable_failure(error, *, infrastructure_retries=0):
     from backend.runtime.control import ControlUnavailable
+    diagnostics = getattr(error, "diagnostics", {}) or {}
+    if (getattr(error, "code", None) == "dsh_runtime_error" and infrastructure_retries < 3
+            and diagnostics.get("phase") == "start_runtime"
+            and diagnostics.get("exception_type") in {"TransportClosedError", "ConnectionResetError", "BrokenPipeError"}):
+        return "dsh_startup_transient", "运行时启动连接暂时中断，确认全部进程退出后重试（最多 3 次）"
     if isinstance(error, ControlUnavailable) and error.code == "control_unavailable":
         return "local_service_unavailable", "本机控制或执行服务暂时不可用，确认执行状态后自动恢复"
     if is_storage_busy(error):

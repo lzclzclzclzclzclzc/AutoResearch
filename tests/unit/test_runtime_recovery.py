@@ -17,6 +17,38 @@ def test_discussion_format_failure_retries_current_task_without_business_arbitra
     assert "保留已收票" in failure[1]
 
 
+def test_transient_sdk_startup_retries_are_bounded_and_configuration_errors_do_not_retry():
+    from backend.adapters.dsh import RuntimeBlocked
+    from backend.runtime.recovery import retryable_failure
+    error = RuntimeBlocked("dsh_runtime_error", "closed during startup", diagnostics={
+        "phase": "start_runtime", "exception_type": "TransportClosedError"})
+    for count in range(3):
+        assert retryable_failure(error, infrastructure_retries=count)[0] == "dsh_startup_transient"
+    assert retryable_failure(error, infrastructure_retries=3) is None
+    for kind, phase in (("FileNotFoundError", "start_runtime"), ("TransportClosedError", "run_turn")):
+        failure = RuntimeBlocked("dsh_runtime_error", "fixture", diagnostics={"phase": phase, "exception_type": kind})
+        assert retryable_failure(failure) is None
+
+
+@pytest.mark.parametrize("complete_snapshot", [False, True])
+@pytest.mark.parametrize("control_finished", [False, True])
+def test_parent_job_receipt_requires_zero_members_and_owner_exit(monkeypatch, complete_snapshot, control_finished):
+    import os
+    import psutil
+    from backend.adapters import runtime_job
+    from backend.runtime.recovery import execution_process_exited
+    execution = {"pid": os.getpid(), "pid_create_time": psutil.Process().create_time() - 100,
+        "process_tree_complete": complete_snapshot,
+        "runtime_containment": {"kind": "windows_job", "name": "Local\\AutoResearchSdk-fixture"}}
+    monkeypatch.setattr(runtime_job, "runtime_job_exited", lambda name: True)
+    assert execution_process_exited(execution, control_finished=control_finished)
+    execution["pid_create_time"] = psutil.Process().create_time()
+    assert not execution_process_exited(execution, control_finished=control_finished)
+    execution["pid_create_time"] -= 100
+    monkeypatch.setattr(runtime_job, "runtime_job_exited", lambda name: False)
+    assert not execution_process_exited(execution, control_finished=control_finished)
+
+
 def project(store):
     return store.start_project(store.create_project({"topic": "recovery", "client_request_id": "recovery", "mode": "demo"})["id"])
 
