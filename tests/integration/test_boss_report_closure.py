@@ -6,6 +6,7 @@ from backend.graphs.discussion_v2 import MemberDiscussion
 from backend.graphs.engine import ResearchEngine
 from backend.persistence.store import Store
 from backend.runtime.control import ControlSupervisor
+from packages.contracts.research import DiscussionFinal
 
 
 @pytest.fixture
@@ -124,6 +125,87 @@ async def test_report_only_god_output_is_corrected_before_source_disposition_and
         assert len([item for item in store.list("task", rid) if item["kind"] == "line"]) == 1
     await runtime.apply_discussion_boss(task, discussion, {**context, "lines": store.lines(rid)})
     assert len([item for item in store.list("task", rid) if item["kind"] == "paper"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("step,malformed,field", [
+    pytest.param("finish_lines", {"targets": None}, "targets", id="null-targets"),
+    pytest.param("dispatch", {"operations": [
+        {"operation": "finish_line", "target": ["line-02"]}]}, "target", id="list-target"),
+    pytest.param("dispatch", {"operations": [
+        {"operation": ["finish_line"], "target": "line-02"}]}, "operation", id="list-operation"),
+    pytest.param("finish_lines", {"targets": ["line-02"], "memory_updates": None},
+        "memory_updates", id="null-memory-updates"),
+])
+async def test_malformed_god_fields_are_corrected_before_boss_effects(scene, step, malformed, field):
+    runtime, task, context = scene
+    store, rid = runtime.store, task["research_id"]
+    corrected = {"content_markdown": "Finish the submitted line", "targets": ["line-02"],
+        "memory_updates": []}
+    invalid = {"next_step": step, "final_output": {"content_markdown": "Finish the submitted line",
+        **malformed}}
+    final_attempts = 0
+
+    async def produce(**arguments):
+        nonlocal final_attempts
+        name = arguments["schema"].__name__
+        if name == "DiscussionTurn":
+            return {"content_markdown": "Review the submitted result",
+                "end_vote": {"final_output": corrected}}
+        if name == "EndBallot":
+            return {"approve": False, "next_step": "finish_lines"}
+        assert name == "DiscussionFinal"
+        final_attempts += 1
+        assert final_attempts <= 2
+        assert not store.get("line", f"{rid}:line-02").get("finish_requested")
+        assert not store.get("boss_operation_plan", task["id"])
+        assert not store.list("boss_decision", rid)
+        if final_attempts == 1:
+            return invalid
+        assert "上次输出校验失败" in arguments["prompt"]
+        assert field in arguments["prompt"].split("上次输出校验失败", 1)[1]
+        return {"next_step": "finish_lines", "final_output": corrected}
+
+    runtime.demo._produce_turn = produce
+    discussion = await MemberDiscussion(runtime).run(rid, "malformed-boss-discussion", "boss",
+        ["boss/member-01"], context, None, ["boss/member-01"])
+    assert final_attempts == 2
+    assert discussion["next_step"] == "finish_lines"
+    assert discussion["final_output"] == corrected
+    budget = next(item for item in store.list("generation_budget", rid) if len(item["attempts"]) == 2)
+    assert [item["status"] for item in budget["attempts"]] == ["rejected", "accepted"]
+    assert field in budget["attempts"][0]["error"]
+    assert not store.get("boss_operation_plan", task["id"])
+    decision = await runtime.apply_discussion_boss(task, discussion, context)
+    assert decision["operations"] == [{"operation": "finish_line", "target": "line-02"}]
+    assert store.get("boss_operation_plan", task["id"])["final_output"] == corrected
+    assert store.get("line", f"{rid}:line-02")["finish_requested"] is True
+
+
+@pytest.mark.asyncio
+async def test_internal_type_error_is_not_retried_as_model_output(scene):
+    runtime, task, context = scene
+    calls = 0
+    failure = TypeError("internal validator bug")
+
+    async def produce(**arguments):
+        nonlocal calls
+        calls += 1
+        assert calls == 1
+        return {"next_step": "finish_lines", "final_output": {
+            "content_markdown": "Finish the submitted line", "targets": ["line-02"]}}
+
+    def validate(output):
+        runtime.validate_discussion_output("boss", output["final_output"], context, output["next_step"])
+        raise failure
+
+    runtime.demo._produce_turn = produce
+    with pytest.raises(TypeError) as caught:
+        await runtime._turn(task["research_id"], "boss/member-01", "boss", task["id"], "god:final",
+            DiscussionFinal, {**context, "discussion_protocol": 2},
+            publish_message=False, output_validator=validate)
+    assert caught.value is failure
+    assert calls == 1
 
 
 @pytest.mark.asyncio

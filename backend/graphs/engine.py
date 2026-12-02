@@ -877,7 +877,10 @@ class ResearchEngine:
         validate_discussion_handoff(role, final_output, context, next_step)
         if role == "boss" and next_step is not None:
             from packages.contracts.research import SharedKnowledge
-            for update in final_output.get("memory_updates", []):
+            updates = final_output.get("memory_updates", [])
+            if not isinstance(updates, list):
+                raise ValueError("共享知识 memory_updates 必须是列表；没有更新时请省略或提供空列表")
+            for update in updates:
                 knowledge = SharedKnowledge.model_validate(update)
                 if any(not self.store.source_exists(context["research_id"], source) for source in knowledge.source_ids):
                     raise ValueError("共享知识必须引用本项目实际存在的来源")

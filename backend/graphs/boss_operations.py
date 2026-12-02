@@ -17,6 +17,8 @@ def normalize_operations(final_output, next_step, lines, source_line_id=None):
                 catalog.setdefault(name, []).append(line["line_id"])
 
     def target(value):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Boss 操作 target 必须是非空的研究线 ID 或名称字符串")
         matches = set(catalog.get(value, []))
         if len(matches) != 1:
             raise ValueError(f"Boss 操作须选择目录中明确的一条研究线：{value}")
@@ -26,9 +28,10 @@ def normalize_operations(final_output, next_step, lines, source_line_id=None):
     if next_step == "report":
         raw = [{"operation": "report"}]
     elif next_step == "finish_lines":
-        raw = [{"operation": "finish_line", "target": item} for item in final_output.get("targets", [])]
-        if not raw:
-            raise ValueError("结束研究线必须明确提供 targets")
+        targets = final_output.get("targets", [])
+        if not isinstance(targets, list) or not targets:
+            raise ValueError("结束研究线 targets 必须是非空的研究线 ID 或名称列表")
+        raw = [{"operation": "finish_line", "target": item} for item in targets]
     elif next_step == "finish_project":
         if raw:
             raise ValueError("结束项目不能同时启动新的操作")
@@ -40,8 +43,8 @@ def normalize_operations(final_output, next_step, lines, source_line_id=None):
         if not isinstance(item, dict):
             raise ValueError("Boss operation 必须是对象")
         kind = item.get("operation")
-        if kind not in {"research", "change_direction", "finish_line", "report"}:
-            raise ValueError("未知的 Boss operation")
+        if not isinstance(kind, str) or kind not in {"research", "change_direction", "finish_line", "report"}:
+            raise ValueError("Boss operation 必须是 research、change_direction、finish_line 或 report 字符串")
         operation = {"operation": kind}
         if kind != "report":
             identity = target(item.get("target"))
