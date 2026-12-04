@@ -353,7 +353,7 @@ def test_provider_get_does_not_rewrite_legacy_endpoint_or_version(tmp_path):
 def test_provider_test_uses_real_messages_request_and_redacts_response(tmp_path, monkeypatch, messages_service, base_suffix, expected_path):
     base, routes, received = messages_service
     synthetic = "sk-LOCAL-MESSAGES-FIXTURE-0123456789"
-    monkeypatch.setenv("DEEPSEEK_API_KEY", synthetic)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     # Neither response content nor server-controlled model metadata may echo a key.
     routes[expected_path] = (200, {"id": "msg-local", "type": "message", "role": "assistant", "model": synthetic,
         "content": [{"type": "text", "text": "OK " + synthetic}], "stop_reason": "end_turn"})
@@ -362,6 +362,7 @@ def test_provider_test_uses_real_messages_request_and_redacts_response(tmp_path,
     saved = c.put("/api/settings/providers/deepseek-default", json={"version": version, "base_url": base + base_suffix,
         "client_request_id": "save-local-messages"})
     assert saved.status_code == 200, saved.text
+    monkeypatch.setenv("DEEPSEEK_API_KEY", synthetic)
     request = {"client_request_id": "test-local-messages"}
     tested = c.post("/api/settings/providers/deepseek-default/test", json=request)
     assert tested.status_code == 200, tested.text
@@ -387,7 +388,7 @@ def test_provider_test_uses_real_messages_request_and_redacts_response(tmp_path,
 def test_chat_success_cannot_hide_missing_messages_endpoint(tmp_path, monkeypatch, messages_service):
     base, routes, received = messages_service
     synthetic = "sk-LOCAL-NOT-FOR-REMOTE-404"
-    monkeypatch.setenv("DEEPSEEK_API_KEY", synthetic)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     routes["/chat/completions"] = (200, {"choices": [{"message": {"content": "OK"}}]})
     routes["/anthropic/v1/messages"] = (404, {"error": {"message": "PRIVATE_ERROR_BODY " + synthetic}})
     assert httpx.post(base + "/chat/completions", json={}, timeout=5, trust_env=False).status_code == 200
@@ -396,6 +397,7 @@ def test_chat_success_cannot_hide_missing_messages_endpoint(tmp_path, monkeypatc
     version = c.get("/api/settings/providers").json()["items"][0]["version"]
     assert c.put("/api/settings/providers/deepseek-default", json={"version": version, "base_url": base + "/anthropic",
         "client_request_id": "save-missing-messages"}).status_code == 200
+    monkeypatch.setenv("DEEPSEEK_API_KEY", synthetic)
     response = c.post("/api/settings/providers/deepseek-default/test", json={"client_request_id": "missing-messages"})
     assert response.status_code == 200, response.text
     assert response.json()["model_available"] is False and response.json()["http_status"] == 404
@@ -417,12 +419,13 @@ def test_chat_success_cannot_hide_missing_messages_endpoint(tmp_path, monkeypatc
 ])
 def test_provider_test_rejects_non_messages_success_body(tmp_path, monkeypatch, messages_service, invalid):
     base, routes, received = messages_service
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-LOCAL-INVALID-CONTRACT")
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     routes["/v1/messages"] = (200, invalid)
     c, app = client(tmp_path)
     version = c.get("/api/settings/providers").json()["items"][0]["version"]
     assert c.put("/api/settings/providers/deepseek-default", json={"version": version, "base_url": base,
         "client_request_id": "save-invalid-contract"}).status_code == 200
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-LOCAL-INVALID-CONTRACT")
     tested = c.post("/api/settings/providers/deepseek-default/test", json={"client_request_id": "invalid-contract"})
     assert tested.status_code == 200, tested.text
     assert tested.json()["model_available"] is False

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import os
 import secrets
@@ -81,6 +82,38 @@ class Research(Input):
         return value.strip()
 
 
+MAX_PROVIDER_TEST_RESPONSE_BYTES = 1024 * 1024
+
+
+class _ResponseTooLargeError(Exception):
+    pass
+
+
+def _url_port(url_str: str, default_port: int) -> int:
+    parsed = urlparse(url_str)
+    if parsed.port is not None:
+        return parsed.port
+    if parsed.scheme == "https":
+        return 443
+    if parsed.scheme == "http":
+        return 80
+    return default_port
+
+
+def _internal_service_ports() -> set[int]:
+    ports: set[int] = set()
+    for env_var, default_url, fallback_port in (
+        ("AUTORESEARCH_CONTROL_URL", "http://127.0.0.1:8766", 8766),
+        ("AUTORESEARCH_RUNNER_URL", "http://127.0.0.1:8767", 8767),
+    ):
+        raw = os.environ.get(env_var) or default_url
+        try:
+            ports.add(_url_port(raw, fallback_port))
+        except ValueError:
+            ports.add(fallback_port)
+    return ports
+
+
 class Provider(Input):
     version: int | None = None
     name: str = Field(default="DeepSeek", min_length=1, max_length=100)
@@ -93,10 +126,31 @@ class Provider(Input):
     @classmethod
     def valid_url(cls, value):
         parsed = urlparse(value)
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError("Base URL 端口无效") from exc
         if parsed.scheme not in {"https", "http"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise ValueError("Base URL 必须是有效的 HTTP(S) 地址，且不包含凭据或查询参数")
-        if parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        host = parsed.hostname
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            addr = None
+        if addr is not None:
+            mapped = getattr(addr, "ipv4_mapped", None)
+            if addr.is_unspecified or (mapped is not None and mapped.is_unspecified):
+                raise ValueError("Base URL 不能使用未指定地址")
+            if addr.is_link_local or (mapped is not None and mapped.is_link_local):
+                raise ValueError("Base URL 不能指向链路本地或元数据地址")
+        if parsed.scheme == "http" and host not in {"localhost", "127.0.0.1", "::1"}:
             raise ValueError("远程模型服务必须使用 HTTPS")
+        is_loopback = host.rstrip(".") == "localhost" or (
+            addr is not None and (addr.is_loopback or (getattr(addr, "ipv4_mapped", None) is not None and addr.ipv4_mapped.is_loopback))
+        )
+        effective_port = port if port is not None else (443 if parsed.scheme == "https" else 80)
+        if is_loopback and effective_port in _internal_service_ports():
+            raise ValueError("Base URL 不能指向 AutoResearch 内部服务端口")
         return messages_base_url(value)
 
 
@@ -290,7 +344,20 @@ def create_app(data_dir: str | Path | None = None, control_client=None, *, testi
             old = s._get(c, "provider", provider_id)
             if old and (body.version is None or old["version"] != body.version):
                 raise StoreError("version_conflict", "模型配置已变化，请重新读取后保存")
+            if old and not body.api_key and messages_url(body.base_url) != messages_url(old.get("base_url")):
+                has_env_key = (
+                    provider_id == "deepseek-default"
+                    and not old.get("credential_disabled")
+                    and bool(os.environ.get("DEEPSEEK_API_KEY"))
+                )
+                if old.get("configured") or old.get("credential_ref") or has_env_key:
+                    raise StoreError(
+                        "credential_required_on_endpoint_change",
+                        "修改模型服务地址时必须重新提供 API Key，不能复用旧地址凭据",
+                        422,
+                    )
             values = {**(old or {}), **body.model_dump(exclude={"client_request_id", "api_key", "version"}), **prepared, "test_status": "untested"}
+            values.setdefault("credential_version", 0)
             if prepared:
                 values["credential_version"] = (old or {}).get("credential_version", 0)+1
                 old_ref = (old or {}).get("credential_ref")
@@ -335,34 +402,59 @@ def create_app(data_dir: str | Path | None = None, control_client=None, *, testi
         result = {"provider_id": provider_id, "credential_valid": False, "model_available": False, "streaming_contract_verified": False,
             "tools_contract_verified": False, "tested_at": now(), "test_kind": "messages_model_call"}
         try:
-            async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
-                response = await client.post(messages_url(p.get("base_url")),
+            async with httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False) as client:
+                async with client.stream(
+                    "POST",
+                    messages_url(p.get("base_url")),
                     headers={"x-api-key": secret, "anthropic-version": "2023-06-01"},
-                    json={"model": p["model"], "messages": [{"role": "user", "content": "Reply OK."}],
-                        "max_tokens": CONNECTION_OUTPUT_TOKENS, "stream": False, "thinking": {"type": "disabled"}})
-                result["http_status"] = response.status_code
-                result["credential_valid"] = True if response.is_success else False if response.status_code in {401, 403} else None
-                if response.is_success:
-                    data = response.json()
-                    valid_message = (isinstance(data, dict) and data.get("type") == "message"
-                        and isinstance(data.get("content"), list) and any(isinstance(part, dict)
-                            and part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].strip()
-                            for part in data["content"]))
-                    result["model_available"] = bool(valid_message)
-                    if valid_message:
-                        returned_model = data.get("model")
-                        if isinstance(returned_model, str):
-                            result["returned_model"] = redact(returned_model, secret)[:200]
-                        result["message"] = "Messages 最小模型调用成功；工具与流式合同尚未验证"
-                    elif isinstance(data, dict) and data.get("type") == "message" and data.get("stop_reason") == "max_tokens":
-                        result["error_code"] = "model_response_truncated"
-                        result["message"] = "服务已响应，但输出达到 token 上限前未生成有效文本；本次测试未通过，请增加测试输出额度后重试"
+                    json={
+                        "model": p["model"],
+                        "messages": [{"role": "user", "content": "Reply OK."}],
+                        "max_tokens": CONNECTION_OUTPUT_TOKENS,
+                        "stream": False,
+                        "thinking": {"type": "disabled"},
+                    },
+                ) as response:
+                    result["http_status"] = response.status_code
+                    result["credential_valid"] = True if response.is_success else False if response.status_code in {401, 403} else None
+                    if response.is_success:
+                        content_length = response.headers.get("content-length")
+                        if content_length is not None:
+                            try:
+                                if int(content_length) > MAX_PROVIDER_TEST_RESPONSE_BYTES:
+                                    raise _ResponseTooLargeError()
+                            except ValueError:
+                                pass
+                        chunks = []
+                        total_bytes = 0
+                        async for chunk in response.aiter_bytes():
+                            total_bytes += len(chunk)
+                            if total_bytes > MAX_PROVIDER_TEST_RESPONSE_BYTES:
+                                raise _ResponseTooLargeError()
+                            chunks.append(chunk)
+                        data = json.loads(b"".join(chunks))
+                        valid_message = (isinstance(data, dict) and data.get("type") == "message"
+                            and isinstance(data.get("content"), list) and any(isinstance(part, dict)
+                                and part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].strip()
+                                for part in data["content"]))
+                        result["model_available"] = bool(valid_message)
+                        if valid_message:
+                            returned_model = data.get("model")
+                            if isinstance(returned_model, str):
+                                result["returned_model"] = redact(returned_model, secret)[:200]
+                            result["message"] = "Messages 最小模型调用成功；工具与流式合同尚未验证"
+                        elif isinstance(data, dict) and data.get("type") == "message" and data.get("stop_reason") == "max_tokens":
+                            result["error_code"] = "model_response_truncated"
+                            result["message"] = "服务已响应，但输出达到 token 上限前未生成有效文本；本次测试未通过，请增加测试输出额度后重试"
+                        else:
+                            result["message"] = "Messages 响应格式无效：需要 type=message 且包含非空 text 内容；连接测试未通过"
+                    elif response.status_code == 404:
+                        result["message"] = "Messages 接口返回 HTTP 404；DeepSeek 官方地址应为 https://api.deepseek.com/anthropic，自定义服务需支持 /v1/messages"
                     else:
-                        result["message"] = "Messages 响应格式无效：需要 type=message 且包含非空 text 内容；连接测试未通过"
-                elif response.status_code == 404:
-                    result["message"] = "Messages 接口返回 HTTP 404；DeepSeek 官方地址应为 https://api.deepseek.com/anthropic，自定义服务需支持 /v1/messages"
-                else:
-                    result["message"] = f"Messages 服务返回 HTTP {response.status_code}，请检查凭据、模型名称及 Messages 地址"
+                        result["message"] = f"Messages 服务返回 HTTP {response.status_code}，请检查凭据、模型名称及 Messages 地址"
+        except _ResponseTooLargeError:
+            result["error_code"] = "response_too_large"
+            result["message"] = "Messages 响应体超过 1 MiB 上限，连接测试未通过"
         except Exception as exc:
             result["message"] = f"连接测试失败：{type(exc).__name__}"
         await asyncio.to_thread(s.patch, "provider", provider_id, test_status="passed" if result["model_available"] else "failed", last_test=result)
