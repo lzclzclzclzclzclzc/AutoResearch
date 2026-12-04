@@ -2,6 +2,7 @@
 // The Python gateway validates every canonical argument and source identity.
 // This dependency-free bundle loads through an absolute official profile overlay.
 import { runLightCpu } from './light-cpu.js'
+import { createWatchdogGuard } from './watchdog-guard.js'
 
 export const name = 'autoresearch-research-tools'
 export const inject = ['tools', 'subprocess']
@@ -96,7 +97,9 @@ export function apply(ctx) {
   )
   const allowed = new Set([...(role === 'god' ? [] : ['web_search', 'web_fetch', 'todo_write']), ...definitions.map(([name]) => name)])
   // Monotonic guard also denies new tools accidentally added to future profiles.
-  if (role !== 'watchdog')
+  if (role === 'watchdog')
+    ctx.tools.guard(createWatchdogGuard(process.env))
+  else
     ctx.tools.guard(execution => allowed.has(execution.name) ? undefined : 'This tool is outside the registered research role policy')
   for (const [name, description, parameters] of definitions) {
     ctx.tools.register({

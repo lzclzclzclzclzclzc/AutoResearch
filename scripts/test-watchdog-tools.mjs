@@ -23,10 +23,14 @@ function registeredTools(role, hasInputs = false) {
   }
 }
 
-test('Watch Dog keeps native tools unrestricted and registers its project repair tools', () => {
+test('Watch Dog installs a scope guard while keeping native tools available and registering repair tools', () => {
   for (const hasInputs of [false, true]) {
     const { tools, guards, names } = registeredTools('watchdog', hasInputs);
-    assert.deepEqual(guards, [], 'Watch Dog must not install a native-tool allowlist');
+    assert.equal(guards.length, 1, 'Watch Dog installs a single scope guard');
+    const [guard] = guards;
+    assert.equal(guard({ name: 'pwsh', arguments: { command: 'Get-Content evidence.txt' } }), undefined);
+    assert.equal(guard({ name: 'read_watchdog_state', arguments: { section: 'line' } }), undefined);
+    assert.equal(guard({ name: 'apply_watchdog_action', arguments: { action: 'resume_task', target_id: 't1' } }), undefined);
     assert.ok(names.includes('read_watchdog_state'));
     assert.ok(names.includes('apply_watchdog_action'));
     for (const name of ['run_light_cpu', 'list_research_inputs', 'read_research_input', 'read_arbitration_context']) {

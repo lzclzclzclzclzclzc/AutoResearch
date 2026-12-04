@@ -126,7 +126,12 @@ def main():
                      "AUTORESEARCH_TOOL_CAPABILITY": payload.get("gateway_token", ""), "AUTORESEARCH_ROLE": payload.get("role", ""),
                      "AUTORESEARCH_HAS_INPUTS": "1" if payload.get("has_inputs") else "0",
                      "AUTORESEARCH_PRIVATE_TURN": "1" if payload.get("auxiliary") else "0",
-                     **({"DSH_PERMISSION_MODE": "danger-full-access"} if payload.get("role") == "watchdog" else {})},
+                     **({"DSH_PERMISSION_MODE": "danger-full-access",
+                         "AUTORESEARCH_WATCHDOG_DATA_DIR": payload.get("data_dir", ""),
+                         "AUTORESEARCH_WATCHDOG_REPO_ROOT": payload.get("repo_root", ""),
+                         "AUTORESEARCH_WATCHDOG_INPUT_DIR": payload.get("input_dir", ""),
+                         "AUTORESEARCH_WATCHDOG_WORKSPACE": payload.get("workspace", "")}
+                        if payload.get("role") == "watchdog" else {})},
                 shutdown_timeout_seconds=1.0) as harness:
             stage("resume_session" if payload["resume"] else "start_session")
             session = harness.resume_session(payload["session_id"]) if payload["resume"] else harness.start_session(payload["session_id"])

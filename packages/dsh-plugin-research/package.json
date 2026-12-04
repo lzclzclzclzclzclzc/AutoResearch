@@ -4,6 +4,6 @@
   "type": "module",
   "main": "index.js",
   "exports": { ".": "./index.js" },
-  "files": ["index.js", "light-cpu.js", "cordis.patch.yml"],
+  "files": ["index.js", "light-cpu.js", "watchdog-guard.js", "cordis.patch.yml"],
   "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
 }

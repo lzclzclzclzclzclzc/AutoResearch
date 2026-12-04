@@ -459,6 +459,12 @@ class DshRuntimeAdapter:
                     auxiliary=private_score,
                     has_inputs=bool(project.get("workspace_path")),
                     plugin_entry=str(Path(__file__).resolve().parents[2] / "packages" / "dsh-plugin-research" / "index.js"))
+                if role == "watchdog":
+                    payload.update(
+                        data_dir=str(self.store.data_dir.resolve()),
+                        repo_root=str(Path(__file__).resolve().parents[2]),
+                        input_dir=str(Path(project["workspace_path"]).expanduser().resolve()) if project.get("workspace_path") else "",
+                    )
                 runtime_phase = "send_payload"
                 proc.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode())
                 await proc.stdin.drain()

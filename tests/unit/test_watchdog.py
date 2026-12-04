@@ -227,3 +227,63 @@ def test_scope_is_rechecked_between_action_registration_and_task_change(scene, m
     with pytest.raises(ResearchStopped):
         service.apply('event', {'action': 'resume_task', 'target_id': task['id']})
     assert store.get('task', task['id'])['status'] == 'failed'
+
+
+@pytest.mark.parametrize('bad_section', ['', 'credential', 'credentials', 'my_credential_store', '../line', 'line-01', 'line\n', 'LINE'])
+def test_read_watchdog_state_rejects_invalid_or_credential_sections(scene, bad_section):
+    service, store, project, _, _ = scene
+    rid = project['id']
+    store.put('watchdog_event', 'event', {'line_id': 'line-01', 'direction_epoch': 1, 'cycle_id': None, 'status': 'diagnosing'}, rid)
+    gateway = ToolGateway(store, service.control, service.runner)
+    try:
+        token = gateway.register(research_id=rid, role='watchdog', agent_id='watchdog',
+            control_generation=1, watchdog_event_id='event', execution_id='diagnostic')
+        with pytest.raises(ValueError):
+            gateway.call(token, {'name': 'read_watchdog_state', 'arguments': {'section': bad_section}})
+    finally:
+        gateway.close()
+
+
+def test_watchdog_prompt_states_filesystem_scope():
+    from backend.runtime.watchdog import WATCHDOG_PROMPT
+    for term in ('data_dir', 'credentials/', 'control/', 'input_dir'):
+        assert term in WATCHDOG_PROMPT
+
+
+def test_sdk_child_passes_watchdog_scope_env(tmp_path, monkeypatch):
+    import io, json, os, sys, psutil
+    from backend.adapters import sdk_child
+
+    captured = {}
+    class Harness:
+        def __init__(self, **kwargs):
+            captured['env'] = kwargs['env']
+        def __enter__(self):
+            return self
+        def start_session(self, session_id):
+            return self
+        def run(self, prompt, **kwargs):
+            return SimpleNamespace(finish_reason='completed', final_response='{"content_markdown":"ok","actions":[]}', events=[])
+        def __exit__(self, *args):
+            pass
+
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    payload = {
+        'api_key': 'dummy-secret', 'gateway_url': 'http://127.0.0.1:1/tool', 'gateway_token': 'cap-token',
+        'role': 'watchdog', 'home': str(tmp_path), 'workspace': str(workspace),
+        'data_dir': str(tmp_path / 'data'), 'repo_root': str(tmp_path / 'repo'), 'input_dir': str(tmp_path / 'inputs'),
+        'timeout': 30, 'parent_pid': os.getpid(), 'parent_create_time': psutil.Process().create_time(),
+        'model': 'deepseek-flash', 'base_url': 'http://127.0.0.1:1', 'resume': False,
+        'session_id': 'wd-session', 'prompt': 'diagnose',
+    }
+    monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps(payload)))
+    monkeypatch.setitem(sys.modules, 'deepseek_harness', SimpleNamespace(DeepSeekHarness=Harness))
+    monkeypatch.setattr(sdk_child, 'contain_windows_runtime', lambda: None)
+    assert sdk_child.main() == 0
+    assert captured['env']['DSH_PERMISSION_MODE'] == 'danger-full-access'
+    assert captured['env']['AUTORESEARCH_WATCHDOG_DATA_DIR'] == str(tmp_path / 'data')
+    assert captured['env']['AUTORESEARCH_WATCHDOG_REPO_ROOT'] == str(tmp_path / 'repo')
+    assert captured['env']['AUTORESEARCH_WATCHDOG_INPUT_DIR'] == str(tmp_path / 'inputs')
+    assert captured['env']['AUTORESEARCH_WATCHDOG_WORKSPACE'] == str(workspace)
+

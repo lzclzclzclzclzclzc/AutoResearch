@@ -229,7 +229,8 @@ class ToolGateway:
             if name == "apply_watchdog_action":
                 return service.apply(event["id"], args, context.get("watchdog_lease_token"))
             section, offset = args.get("section"), args.get("offset", 0)
-            if not isinstance(section, str) or not section or type(offset) is not int or offset < 0:
+            if (not isinstance(section, str) or not re.fullmatch(r"[a-z0-9_]+", section)
+                    or "credential" in section.lower() or type(offset) is not int or offset < 0):
                 raise ValueError("Invalid project state section or offset")
             text = json.dumps(self.store.list(section, research_id), ensure_ascii=False, sort_keys=True)
             page = text[offset:offset + 16384]

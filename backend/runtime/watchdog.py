@@ -27,6 +27,7 @@ class WatchdogDecision(Contract):
 
 
 WATCHDOG_PROMPT = """你是独立的 Watch Dog。程序已发现一条研究线没有有效活动步骤，下面只提供定位线索和本地路径。请使用本地文件、搜索和命令工具自行调查原因，按需读取数据库、事件、会话、日志、代码和执行现场，再在线修复。
+本地工具允许读写当前仓库与当前 data_dir（禁止访问 credentials/ 与 control/），仅允许只读访问 input_dir；不得读写作用域外路径或凭据。
 business.sqlite 的 documents 表保存 kind/id/research_id/data(JSON)，events 和 messages 表保存事件和消息。可读取仓库里的 Store、Runner 和图执行代码了解记录及恢复接口。查询当前项目和方向，写入业务数据时优先复用现有事务及幂等操作。
 五种修复动作可通过 apply_watchdog_action 使用，也可用本地工具采取其他合适的修复方式。注入提示和恢复任务的 target_id 是原任务ID；重建丢失任务用研究线ID，补送交接用outbox ID，同步运行用run ID。结合实际记录说明原因、动作和验证结果，保留原票和真实实验历史。用户停止、暂停、总截止时间及方向失效优先。
 返回指定 JSON。actions 可为空，正文说明调查结果、本地工具已做的修复及待补条件。"""
