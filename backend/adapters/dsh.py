@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import sys
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -78,16 +79,19 @@ def parse_final_object(response, schema, *, finish_reason, record_repair, valida
 
 def kill_tree(pid: int, *, receipt: dict | None = None) -> bool:
     if receipt is not None:
-        receipt.update(process_tree=[], process_tree_complete=False)
+        receipt.setdefault("process_tree", [])
+        receipt.setdefault("process_tree_complete", False)
     try:
         parent = psutil.Process(pid)
         tree = parent.children(recursive=True) + [parent]
         if receipt is not None:
+            observed = []
             for process in tree:
                 try:
-                    receipt["process_tree"].append({"pid": process.pid, "pid_create_time": process.create_time()})
+                    observed.append({"pid": process.pid, "pid_create_time": process.create_time()})
                 except psutil.NoSuchProcess:
                     pass
+            receipt["process_tree"] = observed
             # Preserve all observed identities before killing the root; partial
             # cleanup can orphan children that are no longer discoverable by it.
             receipt["process_tree_complete"] = True
@@ -220,11 +224,42 @@ class DshRuntimeAdapter:
             return False
         if never_started:
             try:
+                await asyncio.wait_for(proc.wait(), 0.2)
+            except asyncio.TimeoutError:
+                if getattr(proc, "returncode", None) is None and hasattr(proc, "kill"):
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                try:
+                    await asyncio.wait_for(proc.wait(), 3)
+                except asyncio.TimeoutError:
+                    return False
+            receipt["exit_receipt"] = {"kind": "runtime_never_started", "execution_attempt_id": execution_id,
+                "owner_exit_code": proc.returncode}
+            return True
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, getattr(signal, "SIGKILL", 9))
+            except ProcessLookupError:
+                pass
+            try:
                 await asyncio.wait_for(proc.wait(), 3)
             except asyncio.TimeoutError:
                 return False
-            receipt["exit_receipt"] = {"kind": "runtime_never_started", "execution_attempt_id": execution_id,
-                "owner_exit_code": proc.returncode}
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while True:
+                try:
+                    os.killpg(proc.pid, 0)
+                except ProcessLookupError:
+                    break
+                except OSError:
+                    return False
+                if asyncio.get_running_loop().time() >= deadline:
+                    return False
+                await asyncio.sleep(0.01)
+            receipt["exit_receipt"] = {"kind": "posix_process_group", "execution_attempt_id": execution_id,
+                "pgid": proc.pid, "owner_exit_code": proc.returncode}
             return True
         return await asyncio.to_thread(kill_tree, proc.pid, receipt=receipt)
 
@@ -418,14 +453,24 @@ class DshRuntimeAdapter:
             runtime_phase = "register_owner"
             runtime_start_sent = False
             never_started = False
+            child_error_received = False
             exit_receipt = {}
             stderr_tail = bytearray()
             stderr_task = asyncio.create_task(_read_stderr_tail(proc.stderr, stderr_tail))
             try:
+                try:
+                    proc_create_time = psutil.Process(proc.pid).create_time()
+                except psutil.NoSuchProcess as error:
+                    never_started = not runtime_start_sent
+                    try:
+                        await asyncio.wait_for(asyncio.shield(stderr_task), 0.5)
+                    except asyncio.TimeoutError:
+                        pass
+                    raise RuntimeBlocked("dsh_interrupted", "SDK 子进程在启动握手前已退出") from error
                 await asyncio.to_thread(self.control.register_process, research_id, execution_id, proc.pid,
-                    psutil.Process(proc.pid).create_time(), "agent", control_generation=generation)
+                    proc_create_time, "agent", control_generation=generation)
                 self.store.patch("execution", logical_key, status="running", pid=proc.pid, started_at=datetime.now(timezone.utc).isoformat(),
-                                 pid_create_time=psutil.Process(proc.pid).create_time())
+                                 pid_create_time=proc_create_time)
                 self.store.emit(research_id, "agent.started", {"mode": "live", "role": role, "execution_attempt_id": execution_id,
                     "attempt": attempt, "session_id": session["session_id"]}, agent_id=agent_id, execution_id=execution_id, task_id=task_id)
                 deadline = datetime.fromisoformat(project["deadline_at"].replace("Z", "+00:00"))
@@ -452,7 +497,7 @@ class DshRuntimeAdapter:
                     return []
                 capability = self.gateway.register(research_id=research_id, role=role, agent_id=agent_id,
                     execution_id=execution_id, control_generation=generation, task_id=task_id,
-                    sdk_owner_pid=proc.pid, sdk_owner_create_time=psutil.Process(proc.pid).create_time(),
+                    sdk_owner_pid=proc.pid, sdk_owner_create_time=proc_create_time,
                     redact_secret=secret,
                     permitted_artifact_ids=artifact_ids(context or {}), **(runtime_context or {}))
                 payload.update(gateway_url=self.gateway.url, gateway_token=capability, role=role,
@@ -530,6 +575,7 @@ class DshRuntimeAdapter:
                     if item.get("type") == "result":
                         final = item
                     if item.get("type") == "error":
+                        child_error_received = True
                         never_started = (not runtime_start_sent and item.get("runtime_never_started") is True
                             and item.get("execution_attempt_id") == execution_id)
                         if not await asyncio.to_thread(self.control.allows_progress, research_id, generation):
@@ -569,6 +615,10 @@ class DshRuntimeAdapter:
                 turn_completed = True
                 return result
             except BaseException as error:
+                if proc.stdin and not proc.stdin.is_closing():
+                    proc.stdin.close()
+                if not child_error_received and not runtime_start_sent and execution_id not in self.attached_jobs:
+                    never_started = True
                 cleanup_receipt = dict(exit_receipt)
                 if not exit_confirmed:
                     try:

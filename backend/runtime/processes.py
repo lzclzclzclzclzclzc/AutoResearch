@@ -181,6 +181,8 @@ class ManagedProcess:
         self.suspended = True
         self.pid = 0
         self.create_time = None
+        self._resume_write_fd = None
+        self._log = None
         cwd = str(Path(cwd).resolve())
         self._command, self._cwd, self._env = command, cwd, env or {}
         Path(log_path).parent.mkdir(parents=True, exist_ok=True)
@@ -205,12 +207,34 @@ class ManagedProcess:
             finally:
                 self._cleanup_prepared_handles()
         else:
-            # Development backend starts stopped via a tiny POSIX wrapper, before exec of the command.
+            # Development backend blocks on an anonymous pipe before exec so resume() cannot race.
             import sys
-            wrapper = "import os,signal,sys;os.kill(os.getpid(),signal.SIGSTOP);os.execvpe(sys.argv[1],sys.argv[1:],os.environ)"
-            self.proc = subprocess.Popen([sys.executable, "-c", wrapper, *self._command], cwd=self._cwd,
-                stdout=self._log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=self._env, start_new_session=True)
-            self.pid = self.proc.pid
+            r_fd, w_fd = os.pipe()
+            try:
+                wrapper = (
+                    "import os,sys;"
+                    "fd=int(sys.argv[1]);"
+                    "data=os.read(fd,1);"
+                    "os.close(fd);"
+                    "os._exit(1) if data!=b'1' else os.execvpe(sys.argv[2],sys.argv[2:],os.environ)"
+                )
+                self.proc = subprocess.Popen(
+                    [sys.executable, "-c", wrapper, str(r_fd), *self._command],
+                    cwd=self._cwd,
+                    stdout=self._log,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    env=self._env,
+                    pass_fds=(r_fd,),
+                    start_new_session=True,
+                )
+                self.pid = self.proc.pid
+                self._resume_write_fd = w_fd
+                w_fd = None
+            finally:
+                os.close(r_fd)
+                if w_fd is not None:
+                    os.close(w_fd)
 
     def capture_identity(self) -> None:
         for _ in range(30):
@@ -296,7 +320,13 @@ class ManagedProcess:
             kernel.CloseHandle(self.thread)
             self.thread = None
         else:
-            os.kill(self.pid, signal.SIGCONT)
+            if self._resume_write_fd is not None:
+                fd = self._resume_write_fd
+                self._resume_write_fd = None
+                try:
+                    os.write(fd, b"1")
+                finally:
+                    os.close(fd)
         self.suspended = False
 
     def poll(self) -> int | None:
@@ -312,7 +342,10 @@ class ManagedProcess:
                 return None
             self.exit_code = None if code.value == 259 else int(code.value)
             return self.exit_code
-        return self.proc.poll()
+        if not self.proc:
+            return self.exit_code
+        self.exit_code = self.proc.poll()
+        return self.exit_code
 
     def tree_alive(self) -> bool:
         with self._handle_lock:
@@ -353,6 +386,8 @@ class ManagedProcess:
             accounting = BASIC_ACCOUNTING()
             _check(kernel.QueryInformationJobObject(self.job, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None), "Query Job accounting")
             return accounting.ActiveProcesses > 0
+        if self.pid <= 0:
+            return False
         try:
             os.killpg(self.pid, 0)
             return True
@@ -378,8 +413,10 @@ class ManagedProcess:
                 return not self.tree_alive()
             except OSError:
                 return False
+        if self.pid <= 0:
+            return True
         try:
-            os.killpg(self.pid, signal.SIGKILL)
+            os.killpg(self.pid, getattr(signal, "SIGKILL", 9))
         except ProcessLookupError:
             pass
         if self.proc:
@@ -405,8 +442,15 @@ class ManagedProcess:
                 self.job = self.thread = self.handle = None
                 self.completion_port = None
             else:
+                if getattr(self, "_resume_write_fd", None) is not None:
+                    try:
+                        os.close(self._resume_write_fd)
+                    except OSError:
+                        pass
+                    self._resume_write_fd = None
                 if getattr(self, "_log", None):
                     self._log.close()
+                    self._log = None
 
     def __del__(self):
         self.close()

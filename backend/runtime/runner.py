@@ -784,7 +784,7 @@ class RunnerSupervisor:
             with self._creation_lock:
                 self._cancelled.add(run_id)
                 process = self._processes.get(run_id) or prepared_process
-            exited = process.terminate() if process else True
+            exited = process.terminate() if process and getattr(process, "pid", True) else True
             try:
                 allowed = self.control.allows_progress(rid)
             except Exception:
@@ -792,6 +792,8 @@ class RunnerSupervisor:
             run.update(state="cancelled" if rid in self._stopped_projects or not allowed else "execution_failed",
                 error=str(exc), stop_reason="start_interrupted")
             self._finish(run, exited)
+            if prepared_process is not None and run_id not in self._processes:
+                prepared_process.close()
             if not exited:
                 raise ResourceConflict("Process exit could not be confirmed; resource reservation is retained") from exc
             final = self.status(run_id)
