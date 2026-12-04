@@ -103,7 +103,16 @@ def messages_service():
 
         def log_message(self, *args):
             pass
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    reserved_servers = []
+    try:
+        while True:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            if server.server_port not in {8766, 8767}:
+                break
+            reserved_servers.append(server)
+    finally:
+        for skipped in reserved_servers:
+            skipped.server_close()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
