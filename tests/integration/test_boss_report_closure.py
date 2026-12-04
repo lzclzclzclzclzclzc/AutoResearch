@@ -309,3 +309,84 @@ async def test_finish_project_does_not_repeat_a_previously_requested_paper(scene
     assert len(reports) == 1
     assert reports[0]["id"] == prior["id"]
     assert len(store.list("report_snapshot", rid)) == 1
+
+
+async def finish_lines_individually(runtime, task, context):
+    store, rid = runtime.store, task["research_id"]
+    for line_id in ("line-01", "line-02"):
+        finishing = {**task, "id": f"finish-{line_id}", "payload": {"line_id": line_id}}
+        source = {"research_id": rid, "lines": store.lines(rid), "line_id": line_id}
+        if line_id == "line-02":
+            source = {**context, "lines": store.lines(rid)}
+        await runtime.apply_discussion_boss(finishing, {"protocol_version": 2,
+            "next_step": "dispatch", "final_output": {"content_markdown": "Finish this line",
+                "operations": [{"operation": "finish_line", "target": line_id}]}}, source)
+    for other in store.list("task", rid):
+        store.finish_task(other["id"])
+
+
+def isolated_worker(runtime, monkeypatch):
+    from backend.runtime import worker
+    monkeypatch.setattr("backend.runtime.control.ControlClient", lambda _: runtime.control)
+    monkeypatch.setattr("backend.runtime.runner.RunnerClient", lambda _: None)
+    monkeypatch.setattr(worker.signal, "signal", lambda *args: None)
+    return asyncio.create_task(worker.run_worker(runtime.store.data_dir, "unused", "unused"))
+
+
+async def wait_until(predicate):
+    async def poll():
+        while not predicate():
+            await asyncio.sleep(0.05)
+    await asyncio.wait_for(poll(), timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_individually_finished_lines_publish_one_complete_report_before_completion(scene, monkeypatch):
+    runtime, task, context = scene
+    store, rid = runtime.store, task["research_id"]
+    attachment = store.data_dir / "first-line-result.txt"
+    attachment.write_text("Measured evidence from the first line", encoding="utf-8")
+    artifact = store.register_artifact(rid, attachment, "text/plain")
+    store.put("submission", "first-line-result", {"line_id": "line-01",
+        "content_markdown": "Earlier measured result", "artifact_ids": [artifact["id"]]}, rid)
+    for identity, line_id in (("first-verification", "line-01"), ("last-verification", "line-02")):
+        store.put("verification", identity, {"line_id": line_id, "passed": True,
+            "content_markdown": "Verified measured evidence"}, rid)
+    await finish_lines_individually(runtime, task, context)
+    assert not any(item["kind"] == "paper" for item in store.list("task", rid))
+    started, release = asyncio.Event(), asyncio.Event()
+    write_paper = ResearchEngine.paper
+
+    async def held_paper(engine, paper_task):
+        started.set()
+        await release.wait()
+        return await write_paper(engine, paper_task)
+
+    monkeypatch.setattr(ResearchEngine, "paper", held_paper)
+    running = isolated_worker(runtime, monkeypatch)
+    try:
+        await wait_until(lambda: started.is_set() or store.project(rid)["status"] == "completed")
+        assert started.is_set(), "Worker completed the project without dispatching its missing Paper"
+        papers = [item for item in store.list("task", rid) if item["kind"] == "paper"]
+        assert len(papers) == 1
+        paper = papers[0]
+        assert paper["status"] == "running"
+        assert store.project(rid)["status"] == "running"
+        assert not store.list("report", rid)
+        frozen = store.get("report_snapshot", paper["payload"]["snapshot_id"])
+        assert {item["id"] for item in frozen["snapshot"]["submissions"]} == {
+            "first-line-result", "submitted-result"}
+        assert {item["id"] for item in frozen["snapshot"]["verifications"]} == {
+            "first-verification", "last-verification"}
+        assert {item["artifact_id"] for item in frozen["artifacts"]} == {artifact["id"]}
+        release.set()
+        await wait_until(lambda: store.project(rid)["status"] == "completed")
+        published = store.get("report", paper["id"])
+        assert published["status"] == "completed"
+        assert store.artifact(published["artifact_id"])
+        assert len([item for item in store.list("task", rid) if item["kind"] == "paper"]) == 1
+        assert len(store.list("report_snapshot", rid)) == 1
+    finally:
+        release.set()
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)

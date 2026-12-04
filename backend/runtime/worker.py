@@ -453,17 +453,15 @@ async def run_worker(data_dir, control_url, runner_url):
                         if claimed:
                             active[task["id"]] = asyncio.create_task(execute(claimed))
                     for project in store.projects():
+                        if project["status"] == "running" and all(line["phase"] == "completed" for line in store.lines(project["id"])):
+                            if not any(t["research_id"] == project["id"] and t["status"] in {"pending", "running", "waiting_recovery", "retry_wait"} for t in store.list("task")):
+                                await asyncio.to_thread(store.advance_project_completion, project["id"], control)
+                                project = store.project(project["id"])
                         if project["status"] in {"running", "blocked"}:
                             project = store.reconcile_project_liveness(project["id"])
                         if project["status"] == "pausing" and not any(t["research_id"] == project["id"] and t["status"] == "running" for t in store.list("task")):
                             store.update_project(project["id"], status="paused")
                             store.emit(project["id"], "research.paused", {"deadline_at": project["deadline_at"]})
-                        if project["status"] == "running" and all(line["phase"] == "completed" for line in store.lines(project["id"])):
-                            if not any(t["research_id"] == project["id"] and t["status"] in {"pending", "running", "waiting_recovery", "retry_wait"} for t in store.list("task")):
-                                store.update_project(project["id"], status="completed", completed_at=now())
-                                if hasattr(control, "complete_project"):
-                                    await asyncio.to_thread(control.complete_project, project["id"])
-                                store.emit(project["id"], "research.completed", {})
                     await watchdog.poll({task_id for task_id, task in active.items() if not task.done()})
                 except Exception as error:
                     # Busy or unavailable business storage never blocks the independent stop service.

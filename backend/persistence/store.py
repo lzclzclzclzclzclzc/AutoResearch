@@ -19,6 +19,7 @@ from backend.persistence.arbitration_store import ArbitrationStoreMixin
 from backend.persistence.resilience import is_storage_busy
 from backend.persistence.runtime_recovery import RuntimeRecoveryStoreMixin
 from backend.persistence.discussion_store import DiscussionStoreMixin
+from backend.persistence.completion import ProjectCompletionStoreMixin
 from packages.prompts.roles import VERSION as PROMPT_VERSION
 
 
@@ -58,7 +59,7 @@ DEFAULT_TEAM = {"n": 2, "m1": 2, "m2": 2, "k": 3, "boss_members": 3,
                 "max_runtime_seconds": 3600, "model_concurrency": 4, "experiment_concurrency": 1, "watchdog_interval_minutes": 10}
 
 
-class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMixin):
+class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMixin, ProjectCompletionStoreMixin):
     def __init__(self, data_dir: str | Path = "data"):
         self.data_dir = Path(data_dir).resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -1262,6 +1263,10 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
                 continue
             payload = json.loads(operation["payload"])
             rid, kind = operation["research_id"], operation["kind"]
+            if kind == "completion_report":
+                applied = self._materialize_completion_report(operation, payload, ReceiptOnly())
+                result["applied" if applied.get("status") in {"report_pending", "cancelled", "superseded"} else "pending"].append(operation["id"])
+                continue
             if kind == "boss_effects":
                 try:
                     applied = self.apply_boss_effects(rid, payload["decision_task_id"], control=ReceiptOnly())
