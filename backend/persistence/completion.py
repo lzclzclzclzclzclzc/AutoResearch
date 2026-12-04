@@ -1,6 +1,45 @@
 """Report-backed project completion, with durable, idempotent Paper admission."""
 import json
 
+_ACTIVE_TASK_STATUSES = {"pending", "running", "waiting_recovery", "retry_wait"}
+_TERMINAL_RUN_STATES = {
+    "completed", "succeeded", "failed", "execution_failed",
+    "early_stopped", "cancelled", "terminated", "interrupted",
+}
+_TERMINAL_LIGHT_CPU_STATES = {"completed", "execution_failed", "cancelled", "interrupted"}
+_ACTIVE_ARBITRATION_STATUSES = {"requested", "pending", "running", "retry_wait", "decided", "applying"}
+
+
+def _work_idle(documents):
+    lines = documents.get("line", [])
+    if not lines or not all(line.get("phase") == "completed" for line in lines):
+        return False
+    if any(task.get("status") in _ACTIVE_TASK_STATUSES for task in documents.get("task", [])):
+        return False
+    runs = documents.get("run", []) + documents.get("experiment_run", [])
+    if any(run.get("state") not in _TERMINAL_RUN_STATES for run in runs):
+        return False
+    if any(job.get("state") not in _TERMINAL_LIGHT_CPU_STATES for job in documents.get("light_cpu", [])):
+        return False
+    if any(item.get("status") == "pending" for item in documents.get("outbox", [])):
+        return False
+    if any(req.get("status") in _ACTIVE_ARBITRATION_STATUSES for req in documents.get("arbitration_request", [])):
+        return False
+    return True
+
+
+def _has_published_report(documents):
+    return any(report.get("status") == "completed" for report in documents.get("report", []))
+
+
+def _control_completion_durable(status, generation):
+    return bool(
+        status.get("completed")
+        and status.get("completion_persisted")
+        and not status.get("stopped")
+        and status.get("control_generation") == generation
+    )
+
 
 class ProjectCompletionStoreMixin:
     def _completion_context(self, connection, research_id):
@@ -8,14 +47,28 @@ class ProjectCompletionStoreMixin:
         documents = {}
         for row in connection.execute(
                 "SELECT kind,data FROM documents WHERE research_id=? "
-                "AND kind IN ('line','task','report')", (research_id,)):
+                "AND kind IN ('line','task','report','run','experiment_run',"
+                "'light_cpu','outbox','arbitration_request')", (research_id,)):
             documents.setdefault(row[0], []).append(json.loads(row[1]))
-        lines, tasks = documents.get("line", []), documents.get("task", [])
-        idle = (project["status"] == "running" and bool(lines)
-            and all(line["phase"] == "completed" for line in lines)
-            and not any(task["status"] in {"pending", "running", "waiting_recovery", "retry_wait"}
-                for task in tasks))
+        idle = project["status"] == "running" and _work_idle(documents)
         return project, documents, idle
+
+    def _complete_paused_project(self, research_id, generation, control):
+        try:
+            control_status = control.status(research_id)
+        except Exception:
+            return {"status": "awaiting_confirmation_sync"}
+        if not _control_completion_durable(control_status, generation):
+            return {"status": "not_ready"}
+        with self.connect() as connection:
+            current, documents, _ = self._completion_context(connection, research_id)
+            ready = (current["status"] in {"running", "pausing", "paused"}
+                and current["control_generation"] == generation
+                and _work_idle(documents)
+                and _has_published_report(documents))
+        if not ready:
+            return {"status": "not_ready"}
+        return self._complete_reported_project(research_id, generation, control, receipt=control_status)
 
     def advance_project_completion(self, research_id, control):
         """Finish only with a published report; otherwise admit one missing Paper.
@@ -27,20 +80,25 @@ class ProjectCompletionStoreMixin:
         from backend.persistence.store import StoreError, now
 
         project = self.project(research_id)
-        if project["status"] != "running":
+        if project["status"] not in {"running", "pausing", "paused"}:
             return {"status": "not_ready"}
         generation = project["control_generation"]
+        if project["status"] in {"pausing", "paused"}:
+            return self._complete_paused_project(research_id, generation, control)
         try:
             allowed = control.allows_progress(research_id, generation)
         except Exception:
             return {"status": "awaiting_confirmation_sync"}
         with self.connect() as connection:
             current, documents, idle = self._completion_context(connection, research_id)
-            published = any(report.get("status") == "completed" for report in documents.get("report", []))
+            published = _has_published_report(documents)
         if idle and published:
             # Control arbitrates stop versus completion and acknowledges durable
             # completion before the business projection. Replays cover a DB failure.
             return self._complete_reported_project(research_id, generation, control)
+        if (current["status"] in {"pausing", "paused"} and current["control_generation"] == generation
+                and _work_idle(documents) and published):
+            return self._complete_paused_project(research_id, generation, control)
         if not allowed:
             return {"status": "not_ready"}
         key = f"completion-report:{research_id}:{generation}"
@@ -82,19 +140,24 @@ class ProjectCompletionStoreMixin:
                 operation = self._stage(connection, research_id, "completion_report", key, candidate)
         return self._materialize_completion_report(operation, candidate, control)
 
-    def _complete_reported_project(self, research_id, generation, control):
+    def _complete_reported_project(self, research_id, generation, control, *, receipt=None):
         from backend.persistence.store import now
 
-        try:
-            receipt = control.complete_project(research_id, control_generation=generation)
-        except Exception:
-            return {"status": "awaiting_confirmation_sync"}
-        if not receipt.get("completed") or not receipt.get("completion_persisted") or receipt.get("stopped"):
-            return {"status": "not_ready"}
+        if receipt is None:
+            try:
+                receipt = control.complete_project(research_id, control_generation=generation)
+            except Exception:
+                return {"status": "awaiting_confirmation_sync"}
+            if (not receipt.get("completed")
+                    or not receipt.get("completion_persisted")
+                    or receipt.get("stopped")
+                    or ("control_generation" in receipt and receipt["control_generation"] != generation)):
+                return {"status": "not_ready"}
         with self.connect(True) as connection:
             project, documents, idle = self._completion_context(connection, research_id)
-            if (not idle or project["control_generation"] != generation or not any(
-                    report.get("status") == "completed" for report in documents.get("report", []))):
+            can_complete = idle or (project["status"] in {"pausing", "paused"} and _work_idle(documents))
+            if (not can_complete or project["control_generation"] != generation
+                    or not _has_published_report(documents)):
                 return {"status": "not_ready"}
             self._update_project(connection, research_id, status="completed",
                 completed_at=receipt.get("completed_at", now()))

@@ -282,3 +282,111 @@ def test_control_journal_failure_defers_business_completion_until_retry(complete
     assert not control.status(rid)["completion_persisted"]
     monkeypatch.setattr(control.journal, "append", append)
     assert store.advance_project_completion(rid, control)["status"] == "completed"
+
+
+@pytest.mark.parametrize("kind,doc", [
+    ("light_cpu", {"state": "preparing"}),
+    ("light_cpu", {"state": "running"}),
+    ("light_cpu", {"state": "finalizing"}),
+    ("experiment_run", {"state": "running"}),
+    ("experiment_run", {"state": "reconciling"}),
+    ("run", {"state": "starting"}),
+    ("outbox", {"status": "pending"}),
+    ("arbitration_request", {"status": "requested"}),
+    ("arbitration_request", {"status": "pending"}),
+    ("arbitration_request", {"status": "running"}),
+    ("arbitration_request", {"status": "retry_wait"}),
+    ("arbitration_request", {"status": "decided"}),
+    ("arbitration_request", {"status": "applying"}),
+])
+def test_active_work_records_prevent_completion_and_report_dispatch(completed_lines, kind, doc):
+    store, rid, control = completed_lines
+    store.put(kind, "active-record", doc, rid)
+    assert store.advance_project_completion(rid, control)["status"] == "not_ready"
+    assert store.project(rid)["status"] == "running"
+    assert not paper_tasks(store, rid)
+    store.put("report", "published", {"status": "completed"}, rid)
+    assert store.advance_project_completion(rid, control)["status"] == "not_ready"
+    assert store.project(rid)["status"] == "running"
+
+
+def test_terminal_work_records_do_not_block_completion(completed_lines):
+    store, rid, control = completed_lines
+    store.put("light_cpu", "done-light", {"state": "completed"}, rid)
+    store.put("experiment_run", "done-exp", {"state": "early_stopped"}, rid)
+    store.put("run", "done-run", {"state": "succeeded"}, rid)
+    store.put("outbox", "done-outbox", {"status": "delivered"}, rid)
+    store.put("arbitration_request", "done-arb", {"status": "applied"}, rid)
+    store.put("report", "published", {"status": "completed"}, rid)
+    assert store.advance_project_completion(rid, control)["status"] == "completed"
+    assert store.project(rid)["status"] == "completed"
+
+
+@pytest.mark.parametrize("pause_state", ["pausing", "paused"])
+def test_paused_project_completes_when_control_already_persisted_completion(completed_lines, pause_state):
+    store, rid, control = completed_lines
+    store.put("report", "published", {"status": "completed"}, rid)
+    control.complete_project(rid, control_generation=1)
+    store.update_project(rid, status=pause_state)
+    assert store.advance_project_completion(rid, control)["status"] == "completed"
+    assert store.project(rid)["status"] == "completed"
+    assert any(event["type"] == "research.completed" for event in store.events(rid))
+
+
+@pytest.mark.parametrize("pause_state", ["pausing", "paused"])
+def test_paused_project_without_control_completion_never_calls_complete_project(completed_lines, monkeypatch, pause_state):
+    store, rid, control = completed_lines
+    store.put("report", "published", {"status": "completed"}, rid)
+    store.update_project(rid, status=pause_state)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("complete_project must not be called for a paused project")
+
+    monkeypatch.setattr(control, "complete_project", forbidden)
+    assert store.advance_project_completion(rid, control)["status"] == "not_ready"
+    assert store.project(rid)["status"] == pause_state
+    assert not paper_tasks(store, rid)
+
+
+def test_paused_project_with_control_completion_defers_when_unready_or_control_unreachable(completed_lines, monkeypatch):
+    store, rid, control = completed_lines
+    control.complete_project(rid, control_generation=1)
+    store.update_project(rid, status="paused")
+
+    assert store.advance_project_completion(rid, control)["status"] == "not_ready"
+    assert store.project(rid)["status"] == "paused"
+    assert not paper_tasks(store, rid)
+
+    store.put("report", "published", {"status": "completed"}, rid)
+    store.put("light_cpu", "active-light", {"state": "running"}, rid)
+    assert store.advance_project_completion(rid, control)["status"] == "not_ready"
+    assert store.project(rid)["status"] == "paused"
+    store.patch("light_cpu", "active-light", state="completed")
+
+    real_status = control.status
+    monkeypatch.setattr(control, "status", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("control down")))
+    assert store.advance_project_completion(rid, control)["status"] == "awaiting_confirmation_sync"
+    assert store.project(rid)["status"] == "paused"
+
+    monkeypatch.setattr(control, "status", lambda *args, **kwargs: {**real_status(rid), "control_generation": 99})
+    assert store.advance_project_completion(rid, control)["status"] == "not_ready"
+    assert store.project(rid)["status"] == "paused"
+
+    monkeypatch.setattr(control, "status", real_status)
+    assert store.advance_project_completion(rid, control)["status"] == "completed"
+    assert store.project(rid)["status"] == "completed"
+
+
+def test_pause_race_after_control_complete_project_still_completes(completed_lines, monkeypatch):
+    store, rid, control = completed_lines
+    store.put("report", "published", {"status": "completed"}, rid)
+    complete = control.complete_project
+
+    def complete_then_pause(*args, **kwargs):
+        receipt = complete(*args, **kwargs)
+        store.update_project(rid, status="paused")
+        return receipt
+
+    monkeypatch.setattr(control, "complete_project", complete_then_pause)
+    assert store.advance_project_completion(rid, control)["status"] == "completed"
+    assert store.project(rid)["status"] == "completed"

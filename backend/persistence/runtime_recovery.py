@@ -97,6 +97,11 @@ class RuntimeRecoveryStoreMixin:
     def reconcile_project_liveness(self, research_id):
         """An idle set of failed lines is blocked, even if the Worker is alive."""
         import json
+        active_run_states = {"starting", "running", "registered", "reconciling", "stopping"}
+        active_light_cpu_states = {
+            "starting", "preparing", "prepared", "claimed",
+            "running", "stopping", "reconciling", "finalizing",
+        }
         with self.connect(True) as c:
             project = self._project(c, research_id)
             aggregate_block = project.get("blocked_reason") == "all_lines_blocked" and (project.get("error") or {}).get("code") == "all_lines_blocked"
@@ -104,15 +109,23 @@ class RuntimeRecoveryStoreMixin:
             if project["status"] != "running" and not (project["status"] == "blocked" and (aggregate_block or report_block)):
                 return project
             self.assert_progress(project)
-            docs = [(row[0], json.loads(row[1])) for row in c.execute("SELECT kind,data FROM documents WHERE research_id=? AND kind IN ('task','line','run','light_job')", (research_id,))]
+            docs = [(row[0], json.loads(row[1])) for row in c.execute(
+                "SELECT kind,data FROM documents WHERE research_id=? "
+                "AND kind IN ('task','line','run','experiment_run','light_cpu','report')",
+                (research_id,),
+            )]
             tasks = [v for k, v in docs if k == "task"]
             lines = [v for k, v in docs if k == "line"]
-            live = any(t["status"] in {"pending", "running", "retry_wait"} for t in tasks) or any(
-                k in {"run", "light_job"} and v.get("state") in {"starting", "running", "registered"} for k, v in docs)
+            reports = [v for k, v in docs if k == "report"]
+            live = (
+                any(t.get("status") in {"pending", "running", "retry_wait"} for t in tasks)
+                or any(k in {"run", "experiment_run"} and v.get("state") in active_run_states for k, v in docs)
+                or any(k == "light_cpu" and v.get("state") in active_light_cpu_states for k, v in docs)
+            )
             report_retry = report_block and any(task.get("kind") == "paper"
-                and task["status"] in {"pending", "running", "retry_wait"} for task in tasks)
+                and task.get("status") in {"pending", "running", "retry_wait"} for task in tasks)
             report_recovered = report_block and any(report.get("status") == "completed"
-                for report in self.list("report", research_id))
+                for report in reports)
             if (aggregate_block and live) or report_retry or report_recovered:
                 result = self._update_project(c, research_id, status="running", blocked_reason=None, error=None)
                 self._emit(c, research_id, "research.resumed", {"reason": "automatic_recovery", "deadline_at": project.get("deadline_at")})

@@ -204,3 +204,41 @@ async def test_legacy_storage_failure_only_recovers_matching_checkpoint_and_neve
         assert not await recover_infrastructure_tasks(store, control)
     finally:
         control.close()
+
+
+@pytest.mark.parametrize("kind,active_state,terminal_state", [
+    ("light_cpu", "preparing", "completed"),
+    ("light_cpu", "running", "completed"),
+    ("light_cpu", "finalizing", "execution_failed"),
+    ("experiment_run", "starting", "completed"),
+    ("experiment_run", "running", "execution_failed"),
+    ("experiment_run", "reconciling", "cancelled"),
+    ("run", "stopping", "interrupted"),
+])
+def test_active_light_cpu_or_experiment_run_prevents_false_all_lines_blocked(tmp_path, kind, active_state, terminal_state):
+    store = Store(tmp_path)
+    p = project(store)
+    for task in store.pending_tasks():
+        store.finish_task(task["id"], result={})
+    for line in store.lines(p["id"]):
+        store.update_line(p["id"], line["line_id"], phase="blocked", error={"code": "fixture"})
+    store.put(kind, "active-work", {"state": active_state}, p["id"])
+    assert store.reconcile_project_liveness(p["id"])["status"] == "running"
+    store.patch(kind, "active-work", state=terminal_state)
+    reconciled = store.reconcile_project_liveness(p["id"])
+    assert reconciled["status"] == "blocked"
+    assert reconciled["blocked_reason"] == "all_lines_blocked"
+
+
+def test_active_light_cpu_reopens_all_lines_blocked_project(tmp_path):
+    store = Store(tmp_path)
+    p = project(store)
+    for task in store.pending_tasks():
+        store.finish_task(task["id"], result={})
+    for line in store.lines(p["id"]):
+        store.update_line(p["id"], line["line_id"], phase="blocked", error={"code": "fixture"})
+    assert store.reconcile_project_liveness(p["id"])["blocked_reason"] == "all_lines_blocked"
+    store.put("light_cpu", "resumed-light", {"state": "running"}, p["id"])
+    resumed = store.reconcile_project_liveness(p["id"])
+    assert resumed["status"] == "running"
+    assert resumed.get("blocked_reason") is None
