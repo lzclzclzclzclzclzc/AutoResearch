@@ -87,6 +87,7 @@ def test_stop_during_delivery_rolls_back_and_obsolete_direction_is_not_consumed(
         result = original(c, kind, *args, **kwargs)
         if kind == "inbox":
             control.terminate(ctx["research_id"])
+            store._update_project(c, ctx["research_id"], status="terminating")
         return result
     monkeypatch.setattr(store, "_put", stop)
     with pytest.raises(StoreError):

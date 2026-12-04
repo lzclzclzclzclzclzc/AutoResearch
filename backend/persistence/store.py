@@ -962,6 +962,9 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
                     recipients=candidate["recipients"], kind="handoff", authored_by_agent_id=f"{line_id}/verify",
                     cycle_id=cycle["id"], line_id=line_id, edge_id=edge_id, outbox_id=outbox_id,
                     submission_id=submission_id, artifact_refs=[], structured={"transition": payload, "verification": report})
+                gate = self._handoff_gate(control, rid, candidate["control_generation"])
+                if gate != "allow":
+                    raise _DispatchDeferred(gate, "control_denied" if gate == "cancel" else "control_unavailable")
                 with self.connect(True) as c:
                     if scope_guard:
                         scope_guard(c)
@@ -970,9 +973,6 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
                         result["delivered" if outbox and outbox.get("status") == "delivered" else "cancelled"].append(outbox_id)
                         continue
                     cycle, line, report = self._verification_handoff(c, outbox)
-                    gate = self._handoff_gate(control, rid, outbox["control_generation"])
-                    if gate != "allow":
-                        raise _DispatchDeferred(gate, "control_denied" if gate == "cancel" else "control_unavailable")
                     received_at, inbox_ids = now(), []
                     for recipient in outbox["recipients"]:
                         identity = hashlib.sha256(canonical([outbox_id, recipient]).encode()).hexdigest()[:32]
@@ -992,15 +992,12 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
                             self._emit(c, rid, "handoff.accepted", {"message_id": message["message_id"], "inbox_id": inbox_id,
                                 "outbox_id": outbox_id, "recipient": recipient}, line_id=cycle["line_id"], cycle_id=cycle["id"])
                         inbox_ids.append(inbox_id)
-                    # A stop during inbox preparation rolls this whole transaction
-                    # back. Control's critical section never waits for SQLite.
+                    # A local stop synced during inbox preparation rolls this
+                    # transaction back without holding SQLite locks across Control RPCs.
                     project = self._project(c, rid)
                     self.assert_progress(project, outbox["control_generation"])
                     if project["status"] == "paused":
                         raise _DispatchDeferred("wait", "research_paused")
-                    gate = self._handoff_gate(control, rid, outbox["control_generation"])
-                    if gate != "allow":
-                        raise _DispatchDeferred(gate, "control_denied" if gate == "cancel" else "control_unavailable")
                     if outbox["payload"]["route"] == "boss":
                         task_id = submission_id + ":boss"
                         task = self._get(c, "task", task_id)
@@ -1049,7 +1046,7 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
         with self.connect(True) as c:
             current = self._project(c, research_id)
             self.assert_progress(current, project["control_generation"])
-            if current["status"] == "paused" or self._handoff_gate(control, research_id, project["control_generation"]) != "allow":
+            if current["status"] == "paused":
                 raise StoreError("inbox_control_unavailable", "控制门禁暂不可用，交接上下文尚未读取", 503)
             sql = "SELECT data FROM documents WHERE kind='inbox' AND research_id=? AND json_extract(data,'$.recipient_id')=?"
             args = [research_id, recipient_id]
@@ -1074,8 +1071,6 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
                     self._emit(c, research_id, "handoff.consumed", {"inbox_id": inbox["id"], "message_id": inbox["message_id"],
                         "recipient_id": recipient_id, "consumer_id": consumer_id}, line_id=inbox["line_id"], cycle_id=inbox["cycle_id"])
                 accepted.append({**inbox, "message": {**json.loads(row["data"]), "cursor": row["cursor"]}})
-            if self._handoff_gate(control, research_id, project["control_generation"]) != "allow":
-                raise StoreError("inbox_control_unavailable", "交接上下文读取尚未确认，请在门禁恢复后重试", 503)
             return accepted
 
     def source_exists(self, research_id, source_id):
@@ -1090,10 +1085,14 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
         recipients = sorted(set(recipient_ids))
         fingerprint = hashlib.sha256(canonical([rid, context["agent_id"], recipients, content]).encode()).hexdigest()
         source_id = context["execution_id"] + ":" + call_id
+        project = self.project(rid)
+        self.assert_progress(project, generation)
+        if project["status"] in {"paused", "pausing", "blocked"} or self._handoff_gate(control, rid, generation) != "allow":
+            raise StoreError("communication_control_unavailable", "当前门禁不允许投递消息", 503)
         with self.connect(True) as c:
             project = self._project(c, rid)
             self.assert_progress(project, generation)
-            if project["status"] in {"paused", "pausing", "blocked"} or self._handoff_gate(control, rid, generation) != "allow":
+            if project["status"] in {"paused", "pausing", "blocked"}:
                 raise StoreError("communication_control_unavailable", "当前门禁不允许投递消息", 503)
             old = (c.execute("SELECT data FROM messages WHERE message_id=? AND research_id=?", (existing_message_id, rid)).fetchone()
                    if existing_message_id else c.execute("SELECT data FROM messages WHERE source_system='dsh_tool' AND source_event_id=?", (source_id,)).fetchone())
@@ -1157,18 +1156,23 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
                 self._put(c, "task", task_id, {"kind": "communication", "status": "pending", "attempt": 0, "created_at": now(),
                     "control_generation": generation, "payload": {"recipient_id": recipient, "message_id": message_id,
                     "inbox_ids": [inbox_ids[m] for m in members]}}, rid)
-            if self._handoff_gate(control, rid, generation) != "allow":
+            project = self._project(c, rid)
+            self.assert_progress(project, generation)
+            if project["status"] in {"paused", "pausing", "blocked"}:
                 raise StoreError("communication_control_unavailable", "投递期间门禁已关闭，消息尚未提交", 503)
             return {"message_id": message_id, "delivery_status": "delivered", "inbox_ids": list(inbox_ids.values())}
 
     def consume_agent_inbox(self, research_id, agent_id, consumer_id, control, direction_epoch=None):
         """Freeze exactly which messages entered a logical model turn, including replay."""
         batch_id = "agent-inbox-" + hashlib.sha256(canonical([research_id, agent_id, consumer_id]).encode()).hexdigest()
+        project = self.project(research_id)
+        self.assert_progress(project)
+        project_generation = project["control_generation"]
+        if self._handoff_gate(control, research_id, project_generation) != "allow":
+            raise StoreError("inbox_control_unavailable", "无法确认读取收件箱的控制门禁", 503)
         with self.connect(True) as c:
             project = self._project(c, research_id)
-            self.assert_progress(project)
-            if self._handoff_gate(control, research_id, project["control_generation"]) != "allow":
-                raise StoreError("inbox_control_unavailable", "无法确认读取收件箱的控制门禁", 503)
+            self.assert_progress(project, project_generation)
             old = self._get(c, "agent_inbox_batch", batch_id)
             if old:
                 return old["items"]
@@ -1193,8 +1197,6 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
                     "recipient_id": agent_id, "consumer_id": consumer_id}, line_id=inbox.get("line_id"))
                 accepted.append({**consumed, "message": json.loads(message[0])})
             self._put(c, "agent_inbox_batch", batch_id, {"agent_id": agent_id, "consumer_id": consumer_id, "items": accepted}, research_id)
-            if self._handoff_gate(control, research_id, project["control_generation"]) != "allow":
-                raise StoreError("inbox_control_unavailable", "读取期间门禁已关闭，消费尚未提交", 503)
             return accepted
 
     def assert_progress(self, project, generation=None):

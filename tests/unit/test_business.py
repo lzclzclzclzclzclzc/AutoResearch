@@ -718,6 +718,7 @@ def test_outbox_stop_fences_cancel_without_recipient_receipts_or_task(business, 
             result = original(c, kind, identity, value, research_id)
             if kind == "message_delivery":
                 ctrl.stopped = True
+                s._update_project(c, rid, status="terminating")
             return result
         monkeypatch.setattr(s, "_put", stop_during_ack)
     assert s.dispatch_outbox(ctrl)["cancelled"] == [oid]

@@ -174,17 +174,27 @@ class WatchdogService:
                 and (self.store.get('cycle', o.get('payload', {}).get('cycle_id', '')) or {}).get('line_id') == lid],
             'line_phase': line.get('phase')}
 
-    def _assert_scope(self, connection, event, lease_token=None):
+    def _assert_scope(self, connection, event, lease_token=None, *, control_allowed=None):
         rid = event['research_id']
         current = self.store._get(connection, 'watchdog_event', event['id'])
         project = self.store._project(connection, rid)
         line = self.store._get(connection, 'line', rid + ':' + event['line_id'])
         token = lease_token if lease_token is not None else event.get('lease_token')
-        if (not self.allowed(project) or not self.control.allows_progress(rid, project['control_generation']) or not line or
+        if (not self.allowed(project) or (control_allowed is not None and not control_allowed) or not line or
                 line.get('finish_requested') or line.get('phase') == 'completed' or line['direction_epoch'] != event['direction_epoch'] or
                 line.get('cycle_id') != event.get('cycle_id') or not current or
                 token is not None and current.get('lease_token') != token):
             raise ResearchStopped('Watch Dog 原诊断范围或租约已失效')
+
+    def _read_control_closure_state(self, research_id, generation):
+        """Fetch Control status and progress gate outside SQLite write locks."""
+        try:
+            status = self.control.status(research_id)
+            allowed = bool(self.control.allows_progress(research_id, generation))
+        except Exception:
+            # A missing Control receipt cannot establish benign closure.
+            return None
+        return {'status': status, 'generation': generation, 'allowed': allowed}
 
     def _actual_progress(self, operation):
         if operation.get('status') != 'applied':
@@ -208,19 +218,18 @@ class WatchdogService:
             return (task.get('attempt', 0) > after.get('attempt', 0) and task.get('status') in {'running', 'completed'})
         return False
 
-    def _close_scope(self, connection, event, error=None):
+    def _close_scope(self, connection, event, error=None, *, control_snapshot=None):
         """Record observed closure, independently of who caused it."""
         current = self.store._get(connection, 'watchdog_event', event['id']) or {}
         if current.get('status') != 'diagnosing' or current.get('lease_token') != event.get('lease_token'):
             return None
+        if control_snapshot is None:
+            # A missing Control receipt cannot establish benign closure.
+            return None
         rid = event['research_id']
         project = self.store._project(connection, rid)
         line = self.store._get(connection, 'line', rid + ':' + event['line_id']) or {}
-        try:
-            control = self.control.status(rid)
-        except Exception:
-            # A missing Control receipt cannot establish benign closure.
-            return None
+        control = control_snapshot['status']
         status, reason = 'cancelled', None
         if project.get('stop_reason') or project.get('stop_id') or project['status'] in {'terminating', 'terminated', 'quarantined'} or (
                 control.get('stopped') and control.get('state') != 'unknown'):
@@ -239,7 +248,9 @@ class WatchdogService:
             status, reason = 'scope_closed', 'project_completed'
         elif parse_time(project.get('deadline_at')) and parse_time(project['deadline_at']) <= self.clock():
             reason = 'deadline_reached'
-        elif control.get('state') == 'unknown' or not self.control.allows_progress(rid, project['control_generation']):
+        elif (control.get('state') == 'unknown' or
+              control_snapshot.get('generation') != project['control_generation'] or
+              not control_snapshot.get('allowed')):
             # A closed gate alone does not prove either completion or stop.
             return None
         elif line.get('phase') == 'completed':
@@ -269,10 +280,20 @@ class WatchdogService:
                 try:
                     await task
                 except Exception as error:
+                    control_snapshot = None
+                    if isinstance(error, ResearchStopped):
+                        snapshot_event = self.store.get('watchdog_event', key)
+                        if snapshot_event:
+                            snapshot_project = self.store.project(snapshot_event['research_id'])
+                            control_snapshot = await asyncio.to_thread(
+                                self._read_control_closure_state,
+                                snapshot_event['research_id'],
+                                snapshot_project['control_generation'],
+                            )
                     with self.store.connect(True) as c:
                         current = self.store._get(c, 'watchdog_event', key)
                         if current and current.get('lease_token') == getattr(task, 'watchdog_lease_token', None) and current.get('status') == 'diagnosing':
-                            if isinstance(error, ResearchStopped) and self._close_scope(c, current, error):
+                            if isinstance(error, ResearchStopped) and self._close_scope(c, current, error, control_snapshot=control_snapshot):
                                 self.active.pop(key, None)
                                 continue
                             event = self.store._put(c, 'watchdog_event', key, {**current, 'status': 'needs_attention', 'error': str(error)}, current['research_id'])
@@ -369,24 +390,29 @@ class WatchdogService:
 
     def _commit_diagnostic(self, event, **changes):
         """Only the diagnostic lease that observed this scope can finish it."""
+        rid = event['research_id']
+        project = self.store.project(rid)
+        control_allowed = bool(self.control.allows_progress(rid, project['control_generation']))
+        control_snapshot = self._read_control_closure_state(rid, project['control_generation'])
         with self.store.connect(True) as connection:
             current = self.store._get(connection, 'watchdog_event', event['id']) or {}
             if current.get('status') != 'diagnosing' or current.get('lease_token') != event.get('lease_token'):
                 return None
             try:
-                self._assert_scope(connection, event, event.get('lease_token'))
+                self._assert_scope(connection, event, event.get('lease_token'), control_allowed=control_allowed)
             except ResearchStopped as error:
-                self._close_scope(connection, event, error)
+                self._close_scope(connection, event, error, control_snapshot=control_snapshot)
                 return None
-            return self.store._put(connection, 'watchdog_event', event['id'], {**current, **changes}, event['research_id'])
+            return self.store._put(connection, 'watchdog_event', event['id'], {**current, **changes}, rid)
 
     async def diagnose(self, event):
         from backend.runtime.generation_budget import GenerationBudget
         rid, eid = event['research_id'], event['id']
         project = self.store.project(rid)
         if not self.allowed(project):
+            control_snapshot = await asyncio.to_thread(self._read_control_closure_state, rid, project['control_generation'])
             with self.store.connect(True) as connection:
-                self._close_scope(connection, event)
+                self._close_scope(connection, event, control_snapshot=control_snapshot)
             return
         conversation = eid + ':watchdog'
         self.store.create_conversation(rid, conversation, title='Watch Dog 诊断与在线修复', kind='watchdog', participants=[{'type': 'agent', 'id': 'watchdog'}], line_id=event['line_id'])
@@ -481,7 +507,7 @@ class WatchdogService:
         if kind == 'task' and target['kind'] == 'watchdog':
             raise ValueError('Watch Dog cannot repair itself')
         with self.store.connect(True) as c:
-            self._assert_scope(c, event, lease_token)
+            self._assert_scope(c, event, lease_token, control_allowed=True)
             operation = self.store._get(c, 'watchdog_action', aid)
             if operation and operation['status'] == 'applied':
                 return operation
@@ -490,11 +516,14 @@ class WatchdogService:
         if kind == 'line':
             if target['id'] != line['id'] or not line.get('cycle_id'):
                 raise ValueError('恢复研究线必须有原方向和周期检查点绑定')
+            latest_project = self.store.project(rid)
+            if not self.allowed(latest_project) or not self.control.allows_progress(rid, latest_project['control_generation']):
+                raise ResearchStopped('恢复提交前范围已失效')
             with self.store.connect(True) as c:
-                self._assert_scope(c, event, lease_token)
+                self._assert_scope(c, event, lease_token, control_allowed=True)
                 current_project = self.store._project(c, rid)
                 current_line = self.store._get(c, 'line', line['id'])
-                if (not self.allowed(current_project) or not self.control.allows_progress(rid, project['control_generation']) or
+                if (not self.allowed(current_project) or
                         current_line.get('finish_requested') or current_line['direction_epoch'] != event['direction_epoch'] or
                         current_line.get('cycle_id') != event.get('cycle_id')):
                     raise ResearchStopped('恢复提交前范围已失效')
@@ -511,13 +540,16 @@ class WatchdogService:
                 if current_project['status'] == 'blocked':
                     self.store._update_project(c, rid, status='running', blocked_reason=None, error=None)
         elif kind == 'task':
+            latest_project = self.store.project(rid)
+            if not self.allowed(latest_project) or not self.control.allows_progress(rid, latest_project['control_generation']):
+                raise ResearchStopped('修复提交前研究已停止')
             with self.store.connect(True) as c:
-                self._assert_scope(c, event, lease_token)
+                self._assert_scope(c, event, lease_token, control_allowed=True)
                 operation = self.store._get(c, 'watchdog_action', aid)
                 if operation['status'] == 'applied':
                     return operation
                 project = self.store._project(c, rid)
-                if not self.allowed(project) or not self.control.allows_progress(rid, project['control_generation']):
+                if not self.allowed(project):
                     raise ResearchStopped('修复提交前研究已停止')
                 current = self.store._get(c, kind, target['id'])
                 target_line = self.store._get(c, 'line', rid + ':' + current.get('payload', {}).get('line_id', ''))
@@ -549,16 +581,20 @@ class WatchdogService:
             after = self.runner.status(target.get('experiment_run_id', target['id']))
             if after.get('state') == 'unknown' or after.get('research_id') != rid:
                 raise ValueError('Runner 尚未确认运行身份或真实终态')
+            latest_project = self.store.project(rid)
+            control_allowed = bool(self.control.allows_progress(rid, latest_project['control_generation']))
             with self.store.connect(True) as c:
-                self._assert_scope(c, event, lease_token)
+                self._assert_scope(c, event, lease_token, control_allowed=control_allowed)
                 after = self.store._put(c, 'run', target['id'], after, rid)
                 self.store._put(c, 'watchdog_action', aid, {**operation, 'status': 'applied', 'after': after}, rid)
         else:
             self.store.dispatch_outbox(self.control, 100, rid, only_outbox_id=target['id'],
                 scope_guard=lambda connection: self._assert_scope(connection, event, lease_token))
             after = self.store.get('outbox', target['id'])
+            latest_project = self.store.project(rid)
+            control_allowed = bool(self.control.allows_progress(rid, latest_project['control_generation']))
             with self.store.connect(True) as c:
-                self._assert_scope(c, event, lease_token)
+                self._assert_scope(c, event, lease_token, control_allowed=control_allowed)
                 self.store._put(c, 'watchdog_action', aid, {**operation, 'status': 'applied', 'after': after}, rid)
         self.store.emit(rid, 'watchdog.action_applied', {'operation_id': aid, 'action': action,
             'operation': self.store.get('watchdog_action', aid)}, line_id=event['line_id'])
