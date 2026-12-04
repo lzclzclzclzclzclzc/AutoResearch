@@ -10,10 +10,49 @@ from pathlib import Path
 from backend.persistence import Store, StoreError, new_id, now
 
 
+_QUOTED_CREDENTIAL_RE = re.compile(
+    r"""(?i)(["']?)(authorization|(?:x[_-])?api[_-]?key)\1(\s*[:=]\s*)(["'])(bearer\s+)?(?:[^"'\\\r\n]|\\.)+"""
+)
+_UNQUOTED_CREDENTIAL_RE = re.compile(
+    r"""(?i)((?:authorization|(?:x[_-])?api[_-]?key)\s*[:=]\s*(?:bearer\s+)?)(?:\[(?:REDACTED|CAPABILITY)\]|[^\s,;\\"'\}\]\)]+)+"""
+)
+
+
 def redact(value: str, secret: str | None = None) -> str:
+    """Redact credentials from plain text or structured string snippets without eating syntax delimiters."""
     if secret:
         value = value.replace(secret, "[REDACTED]")
-    return re.sub(r"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?|api[_-]?key\s*[:=]\s*)[^\s,;]+", r"\1[REDACTED]", value)
+    value = _QUOTED_CREDENTIAL_RE.sub(
+        lambda match: f"{match.group(1)}{match.group(2)}{match.group(1)}{match.group(3)}{match.group(4)}{match.group(5) or ''}[REDACTED]",
+        value,
+    )
+    return _UNQUOTED_CREDENTIAL_RE.sub(r"\1[REDACTED]", value)
+
+
+def redact_value(value, secret: str | None = None, *, replacements: tuple[tuple[str, str], ...] = ()):
+    """Recursively redact parsed JSON/Python structures after decoding wire envelopes."""
+    if isinstance(value, str):
+        text = value
+        for needle, replacement in replacements:
+            if needle:
+                text = text.replace(needle, replacement)
+        return redact(text, secret)
+    if isinstance(value, dict):
+        redacted = {}
+        for key, item in value.items():
+            if isinstance(key, str):
+                for needle, replacement in replacements:
+                    if needle:
+                        key = key.replace(needle, replacement)
+                if secret:
+                    key = key.replace(secret, "[REDACTED]")
+            redacted[key] = redact_value(item, secret, replacements=replacements)
+        return redacted
+    if isinstance(value, list):
+        return [redact_value(item, secret, replacements=replacements) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_value(item, secret, replacements=replacements) for item in value)
+    return value
 
 
 class DATA_BLOB(ctypes.Structure):

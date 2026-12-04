@@ -377,14 +377,14 @@ class ToolGateway:
         raise PermissionError("Unregistered tool")
 
     def record_stream(self, context, args):
-        from backend.services.credentials import redact
+        from backend.services.credentials import redact_value
         # Scheduling scores are already retained once in the SDK result trace.
         if context.get("suppress_chat"):
             return {"accepted": True, "seq": 0}
         # A wire cursor is accepted once before any cumulative buffer mutation.
         # Replayed chunks cannot corrupt the next snapshot's prefix.
         with context.setdefault("stream_lock", threading.RLock()):
-            chunk = json.loads(redact(json.dumps(args.get("chunk", {}), ensure_ascii=False), context.get("redact_secret")))
+            chunk = redact_value(args.get("chunk", {}), context.get("redact_secret"))
             stream_id, cursor = str(args.get("stream_id")), int(args.get("cursor", 0))
             if cursor < 1:
                 raise ValueError("A positive stable stream cursor is required")

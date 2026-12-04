@@ -478,10 +478,11 @@ class DshRuntimeAdapter:
                     self._assert_arbitration_open(runtime_context)
                     offset += 1
                     try:
-                        from backend.services.credentials import redact
-                        item = json.loads(redact(line.decode("utf-8").replace(capability, "[CAPABILITY]"), secret))
+                        raw_item = json.loads(line.decode("utf-8", errors="replace"))
                     except json.JSONDecodeError:
                         continue
+                    from backend.services.credentials import redact_value
+                    item = redact_value(raw_item, secret, replacements=((capability, "[CAPABILITY]"),))
                     if item.get("type") == "runtime_ready":
                         if item.get("execution_attempt_id") != execution_id or runtime_start_sent:
                             raise RuntimeBlocked("runtime_protocol_error", "SDK 启动握手身份无效")
