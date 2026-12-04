@@ -23,8 +23,11 @@ from backend.runtime.control import ControlUnavailable
 from backend.runtime.evidence import validate_execution_checks, validate_report_facts
 from backend.persistence.store import StoreError
 from packages.contracts.research import (BossDecision, ExperimentSpec, Implementation, MessageReply, MonitorDecision, Proposal, ResourceAdvice,
-    Role, RunAssessment, StageReport, Verification, LegacyVerification, Issue, assert_spec_unchanged, digest, validate_issue_transition)
+    Role, RunAssessment, StageReport, Verification, LegacyVerification, Issue, digest, validate_issue_transition)
 from packages.prompts.roles import VERSION, role_prompt, discussion_prompt
+
+
+IMPLEMENTATION_MONITOR_INTERVAL_SECONDS = 60
 
 
 def god_prompt_context(sections):
@@ -201,6 +204,11 @@ class ResearchEngine:
         failure_id = "turn-failure-" + digest([research_id, agent_id, original_values["task_id"], original_values["turn_id"],
             original_values["schema"].model_json_schema(), original_values["context"]])
         saved_failure = self.store.get("turn_failure", failure_id)
+        if saved_failure is None:
+            from backend.graphs.recovery_schema import saved_turn_failure
+            saved_failure = saved_turn_failure(self.store, research_id, agent_id, original_values["task_id"],
+                original_values["turn_id"], original_values["schema"], original_values["context"],
+                root.get("id") or original_values["task_id"])
         root = current_task.get() or {}
         marker = root.get("recovery_marker") or {}
         if marker.get("resume_point") == "engine.validate_output":
@@ -314,7 +322,6 @@ class ResearchEngine:
                 raise ValueError("Implementation recovery needs the original frozen ExperimentSpec")
             spec = ExperimentSpec.model_validate(original["spec"])
             implementation = Implementation.model_validate(bind_metadata(Implementation, result, {"spec": spec.model_dump()}))
-            assert_spec_unchanged(spec, implementation)
             names = []
             for relative in implementation.files:
                 normalized = os.path.normpath(relative.replace("\\", "/")).replace("\\", "/")
@@ -650,17 +657,19 @@ class ResearchEngine:
                 line_id=line_id, output_validator=output_validator, decision_source="god",
                 arbitration_id=request["id"], repaired_for_agent_id=agent_id, **options)
         if action == "request_revision":
+            from packages.contracts.research import RequestRevisionDecision
             if decision["target_role"] != role:
                 raise ValueError("An output revision must remain with its original role")
             await self.arbitration.apply(request["id"], decision, effect_kind="request_revision")
+            # Apply the saved representation first so historical effect hashes
+            # stay stable, then fold its legacy constraints into the handoff.
+            instructions = RequestRevisionDecision.model_validate(decision).instructions
             self.store.put("recovery_revision", request["id"], {"agent_id": agent_id, "role": role,
-                "source_task_id": task_id, "source_turn_id": turn_id, "instructions": decision["instructions"],
-                "allowed_changes": decision["allowed_changes"], "acceptance_checks": decision["acceptance_checks"],
+                "source_task_id": task_id, "source_turn_id": turn_id, "instructions": instructions,
                 "recovery_chain_id": request["recovery_chain_id"]}, request["research_id"])
             result = await self.turn(request["research_id"], agent_id, role, task_id,
                 turn_id + ":god-revision:" + request["id"], schema,
-                {**context, "instruction": decision["instructions"], "god_revision_of": request["id"],
-                    "allowed_changes": decision["allowed_changes"], "acceptance_checks": decision["acceptance_checks"]},
+                {**context, "instruction": instructions, "god_revision_of": request["id"]},
                 conversation_id=conversation_id, line_id=line_id, output_validator=output_validator,
                 recovery_chain_id=request["recovery_chain_id"], **options)
             self.store.patch("recovery_revision", request["id"], status="fulfilled", result_hash=digest(result))
@@ -868,7 +877,10 @@ class ResearchEngine:
         validate_discussion_handoff(role, final_output, context, next_step)
         if role == "boss" and next_step is not None:
             from packages.contracts.research import SharedKnowledge
-            for update in final_output.get("memory_updates", []):
+            updates = final_output.get("memory_updates", [])
+            if not isinstance(updates, list):
+                raise ValueError("共享知识 memory_updates 必须是列表；没有更新时请省略或提供空列表")
+            for update in updates:
                 knowledge = SharedKnowledge.model_validate(update)
                 if any(not self.store.source_exists(context["research_id"], source) for source in knowledge.source_ids):
                     raise ValueError("共享知识必须引用本项目实际存在的来源")
@@ -954,10 +966,19 @@ class ResearchEngine:
             self.store.update_line(research_id, line_id, phase="implementation", active_spec_id=spec_id)
             return {"spec_id": spec_id, "revision": revision, "code_attempt": 1}
         self.store.update_line(research_id, line_id, phase="exploration")
+        line_cycle_ids = {
+            cycle["id"]
+            for cycle in self.store.list("cycle", research_id, line_id=line_id)
+        }
+        previous_verifications = [
+            report
+            for report in self.store.list("verification", research_id)
+            if report.get("cycle_id") in line_cycle_ids
+        ]
         context = {"topic": p["topic"], "description": p.get("description", ""), "workspace_path": p.get("workspace_path"),
             "objective": self.store.get("cycle", state["cycle_id"])["objective"],
             "deadline_at": p["deadline_at"], "direction_epoch": state["direction_epoch"],
-            "instruction": "设计完整实验，必须包含所有固定设置与允许调整边界", "previous_verifications": self.store.list("verification", research_id, cycle_id=state["cycle_id"])}
+            "instruction": "设计完整实验，必须包含所有固定设置与允许调整边界。previous_verifications 包含本线所有周期的历史验证，可按其中的 artifact_id 读取本线历史证据；历史结果仍需判断是否适用于当前计划。", "previous_verifications": previous_verifications}
         context["implementation_revision_requests"] = self.store.list("spec_revision_request", research_id, line_id=line_id)
         context["line_instructions"] = self.store.list("line_instruction", research_id, line_id=line_id)
         exploration_context = {**context, "received_handoffs": await asyncio.to_thread(self.store.consume_inbox,
@@ -992,9 +1013,56 @@ class ResearchEngine:
         raw = self.store.get("spec", state["spec_id"])
         return ExperimentSpec.model_validate({k: v for k, v in raw.items() if k in ExperimentSpec.model_fields})
 
+    def formal_input_paths(self, state):
+        """Bind input location once per spec, before generating any experiment code."""
+        with self.store.connect(True) as connection:
+            binding = self.store._get(connection, "experiment_input", state["spec_id"])
+            if binding is None:
+                selected = self.store._project(connection, state["research_id"]).get("workspace_path")
+                input_dir = None
+                if selected:
+                    try:
+                        root = Path(selected).expanduser()
+                        if not root.is_absolute():
+                            raise ValueError("input directory must be absolute")
+                        input_dir = str(root.resolve())
+                    except (OSError, ValueError, RuntimeError) as error:
+                        raise RuntimeBlocked("research_input_unavailable", "用户数据目录无法解析，请检查研究的数据目录设置") from error
+                binding = self.store._put(connection, "experiment_input", state["spec_id"],
+                    {"input_dir": input_dir}, state["research_id"])
+        return {"input_dir": binding["input_dir"], "input_env": "AUTORESEARCH_INPUT_DIR",
+            "workspace_env": "AUTORESEARCH_WORKSPACE_DIR"}
+
+    def legacy_implementation_correction(self, state, implementation_id):
+        """Reuse a completed pre-upgrade correction without requesting a new one."""
+        repair_id = implementation_id + ":config-repair" + recovery_suffix()
+        if not self.store.get("implementation_config_repair", repair_id):
+            return None
+        watchdog = (current_task.get() or {}).get("watchdog_recovery_generation", 0)
+        turn_id = "code:config-repair" + (f":watchdog-{watchdog}" if watchdog else "") + recovery_suffix()
+        executions = self.store.list("execution", state["research_id"], task_id=implementation_id,
+            agent_id=f"{state['line_id']}/implementation", status="completed")
+        for execution in sorted(executions, key=lambda item: item.get("completed_at", ""), reverse=True):
+            candidate = execution.get("turn_id", "")
+            if not candidate.startswith(turn_id):
+                continue
+            suffix = candidate[len(turn_id):]
+            expanded = suffix.split(":")
+            if not (suffix in {"", ":repair"} or
+                    (suffix.startswith(":repair-") and suffix[len(":repair-"):].isdigit()) or
+                    (len(expanded) == 4 and expanded[:2] == ["", "more-output"]
+                     and all(part.isdigit() for part in expanded[2:]))):
+                continue
+            try:
+                return Implementation.model_validate(execution.get("output")).model_dump()
+            except ValueError:
+                continue
+        return None
+
     async def implement(self, state):
         await self.line_open(state)
         spec = self.spec(state)
+        runtime_paths = self.formal_input_paths(state)
         implementation_id = state["spec_id"] + f":implementation-{state.get('code_attempt', 1)}"
         recovery = self.store.get("implementation_recovery", state.get("implementation_recovery_id", ""))
         marker = (current_task.get() or {}).get("recovery_marker") or {}
@@ -1002,7 +1070,6 @@ class ResearchEngine:
             request = self.store.get("arbitration_request", marker["arbitration_id"])
             if marker["decision"]["action"] == "repair_output":
                 recovery = {"output": marker["decision"]["output"]}
-                assert_spec_unchanged(spec, Implementation.model_validate(recovery["output"]))
                 await self.arbitration.apply(request["id"], marker["decision"])
             elif marker["decision"]["action"] == "request_revision":
                 await self.arbitration.apply(request["id"], marker["decision"])
@@ -1013,77 +1080,29 @@ class ResearchEngine:
                 return {"implementation_route": "design", "revision": state["revision"] + 1}
             else:
                 await self.recover_action(request, marker["decision"], context={"spec": spec.model_dump()}, line_id=state["line_id"])
-        result = recovery["output"] if recovery else await self.turn(state["research_id"], f"{state['line_id']}/implementation", "implementation", implementation_id, "code", Implementation,
+        result = recovery["output"] if recovery else self.legacy_implementation_correction(state, implementation_id)
+        if result is None:
+            result = await self.turn(state["research_id"], f"{state['line_id']}/implementation", "implementation", implementation_id, "code", Implementation,
             {"instruction": "完整实现或修复冻结计划，返回相对路径源文件与 Python 入口，禁止改动固定配置。修复必须根据真实失败证据恢复既定方案", "spec": spec.model_dump(), "spec_hash": digest(spec.model_dump()), "direction_epoch": state["direction_epoch"],
 
+             "runtime_paths": runtime_paths,
              "resource_feedback": self.store.get("resource_feedback", state["spec_id"]),
              "prior_runtime_assessments": self.store.list("run_assessment", state["research_id"], spec_id=state["spec_id"]),
              "prior_runs": [run for run in self.store.list("run", state["research_id"]) if run.get("spec_id") == state["spec_id"]]},
             conversation_id=implementation_id, line_id=state["line_id"])
         implementation = Implementation.model_validate(bind_metadata(Implementation, result, {"spec": spec.model_dump()}))
         await self.line_open(state)
-        try:
-            assert_spec_unchanged(spec, implementation)
-        except ValueError as error:
-            # A malformed configuration echo should be corrected by its author
-            # before reopening both scientific design groups. Never overwrite it.
-            repair_id = implementation_id + ":config-repair" + recovery_suffix()
-            if not self.store.get("implementation_config_repair", repair_id):
-                self.store.put("implementation_config_repair", repair_id, {"spec_id": state["spec_id"],
-                    "original_output": result, "reason": str(error), "status": "requested"}, state["research_id"])
-                self.store.emit(state["research_id"], "implementation.config_repair_requested",
-                    {"implementation_id": implementation_id, "spec_id": state["spec_id"]}, line_id=state["line_id"])
-            result = await self.turn(state["research_id"], f"{state['line_id']}/implementation", "implementation",
-                implementation_id, "code:config-repair", Implementation,
-                {"instruction": "纠正上次实现与冻结配置的不一致。actual_config 如提供应与 spec.fixed 一致，不得混入其他字段；系统哈希由程序填写。同步核查并修正源代码，禁止只改配置声明掩盖代码偏离。若认为冻结方案无法实现，保留真实不一致，交原设计组处理。返回完整实现。",
-                    "spec": spec.model_dump(), "spec_hash": digest(spec.model_dump()),
-
-                    "configuration_error": str(error), "prior_implementation": result,
-                    "direction_epoch": state["direction_epoch"]},
-                conversation_id=implementation_id, line_id=state["line_id"])
-            implementation = Implementation.model_validate(bind_metadata(Implementation, result, {"spec": spec.model_dump()}))
-            self.store.patch("implementation_config_repair", repair_id,
-                status="corrected" if implementation.spec_hash == digest(spec.model_dump()) and implementation.actual_config == spec.fixed else "requires_design_revision")
-            await self.line_open(state)
-        try:
-            assert_spec_unchanged(spec, implementation)
-        except ValueError as error:
-            signature = digest([spec.fixed, implementation.actual_config, implementation.spec_hash == digest(spec.model_dump())])
-            previous_requests = self.store.list("spec_revision_request", state["research_id"], line_id=state["line_id"])
-            self.store.put("spec_revision_request", implementation_id, {"line_id": state["line_id"], "spec_id": state["spec_id"],
-                "signature": signature, "implementation_output": result, "reason": "Implementation 试图改变冻结的研究固定项，需要共同修订"}, state["research_id"])
-            self.store.create_message(state["research_id"], state["cycle_id"] + ":spec_revision", {"type": "system", "id": "policy"},
-                "实现配置与冻结方案不一致，已禁止执行并将修订请求同时交 Exploration / Critic。原始实现回复保留在对应会话。",
-                source_system="spec_policy", source_event_id=implementation_id,
-                recipients=[{"type": "group", "id": f"{state['line_id']}/exploration"}, {"type": "group", "id": f"{state['line_id']}/critic"}], kind="policy")
-            if state.get("code_attempt", 1) > 1 and state.get("run_id"):
-                return {"implementation_route": "package"}
-            if any(request.get("signature") == signature for request in previous_requests):
-                resolution = await self.arbitration.resolve(research_id=state["research_id"], source_task_id=state["task_id"],
-                    scope_kind="implementation", scope_id=state["cycle_id"], reason_code="design_deadlock", origin_node="line.implement",
-                    context={"spec": spec.model_dump(), "implementation_output": result, "signature": signature,
-                        "prior_revision_requests": previous_requests, "validation_error": str(error)}, target_schema=Implementation,
-                    allowed_actions=["repair_output", "request_revision", "finish_scope", "needs_external_input"],
-                    line_id=state["line_id"], output_validator=lambda output: assert_spec_unchanged(spec, Implementation.model_validate(output)))
-                request = self.store.get("arbitration_request", resolution["arbitration_id"])
-                if resolution["action"] == "repair_output":
-                    repaired = Implementation.model_validate(resolution["output"])
-                    assert_spec_unchanged(spec, repaired)
-                    self.store.put("implementation_recovery", implementation_id, {"output": repaired.model_dump(),
-                        "arbitration_id": request["id"]}, state["research_id"])
-                    await self.arbitration.apply(request["id"], resolution)
-                    # The next code attempt consumes the validated repair; no old file/plan is rewritten.
-                    self.store.close_recovery_chain(request["recovery_chain_id"])
-                    return {"implementation_route": "implement", "code_attempt": state.get("code_attempt", 1) + 1,
-                        "implementation_recovery_id": implementation_id}
-                if resolution["action"] == "request_revision":
-                    self.store.put("spec_revision_request", request["id"], {"line_id": state["line_id"], "spec_id": state["spec_id"],
-                        "reason": resolution["instructions"], "god_revision": resolution, "recovery_chain_id": request["recovery_chain_id"]}, state["research_id"])
-                    await self.arbitration.apply(request["id"], resolution, effect_kind="request_revision")
-                    return {"implementation_route": "design", "revision": state["revision"] + 1}
-                await self.recover_action(request, resolution, context={"spec": spec.model_dump()}, line_id=state["line_id"])
-            return {"implementation_route": "design", "revision": state["revision"] + 1}
-        workspace = self.store.data_dir / "projects" / state["research_id"] / "workspaces" / state["line_id"] / f"epoch-{state['direction_epoch']}" / f"revision-{state['revision']}" / f"code-{state.get('code_attempt', 1)}"
+        saved = self.store.get("implementation", implementation_id)
+        if saved and saved.get("cwd"):
+            workspace = Path(saved["cwd"])
+        else:
+            cycle_key = digest(state["cycle_id"])[:16]
+            workspace = (
+                self.store.data_dir / "projects" / state["research_id"]
+                / "workspaces" / state["line_id"] / f"cycle-{cycle_key}"
+                / f"epoch-{state['direction_epoch']}" / f"revision-{state['revision']}"
+                / f"code-{state.get('code_attempt', 1)}"
+            )
         workspace.mkdir(parents=True, exist_ok=True)
         for relative, content in implementation.files.items():
             target = (workspace / relative).resolve()
@@ -1096,7 +1115,8 @@ class ResearchEngine:
             raise RuntimeBlocked("invalid_entrypoint", "实验入口必须是工作区内的文件")
         result = implementation.model_dump()
         code_version = digest(implementation.files)
-        self.store.put("implementation", implementation_id, {**result, "spec_id": state["spec_id"], "cwd": str(workspace), "code_version": code_version}, state["research_id"])
+        self.store.put("implementation", implementation_id, {**result, "spec_id": state["spec_id"],
+            "cwd": str(workspace), "code_version": code_version, "input_dir": runtime_paths["input_dir"]}, state["research_id"])
         for chain in self.store.list("recovery_chain", state["research_id"]):
             if (chain.get("source_task_id") == state["task_id"] and chain.get("scope_id") == state["cycle_id"] and
                     chain.get("resume_point") == "line.implement" and chain["status"] not in {"fulfilled", "cancelled"}):
@@ -1279,7 +1299,12 @@ class ResearchEngine:
         # their actual original cwd, including pre-upgrade run-1 identities.
         prior = await asyncio.to_thread(self.runner.status, run_id) if allocation.get("bound_run_id") else {}
         workspace = Path(prior.get("cwd") or (Path(impl["cwd"]).parent / (Path(impl["cwd"]).name + "-runs") / f"attempt-{attempt}"))
+        input_dir = (prior.get("input_dir") if prior.get("cwd") else impl["input_dir"] if "input_dir" in impl
+            else self.formal_input_paths(state)["input_dir"])
         if not prior.get("cwd"):
+            if input_dir and not Path(input_dir).is_dir():
+                raise RuntimeBlocked("research_input_unavailable",
+                    f"本实验绑定的数据目录不存在或无法访问：{input_dir}。请恢复该目录；尚未启动正式实验。")
             workspace.mkdir(parents=True, exist_ok=True)
             for relative, source in impl["files"].items():
                 target = (workspace / relative).resolve()
@@ -1292,7 +1317,7 @@ class ResearchEngine:
                 else:
                     target.write_bytes(source.encode("utf-8"))
         payload = {**allocation, "experiment_run_id": run_id, "start_operation_id": run_id + ":start", "command": [sys.executable, "-u", impl["entrypoint"], *impl["arguments"]],
-                   "cwd": str(workspace), "code_version": impl["code_version"]}
+                   "cwd": str(workspace), "code_version": impl["code_version"], "input_dir": input_dir}
         await self.line_open(state)
         try:
             run = await asyncio.to_thread(self.runner.start, payload)
@@ -1343,12 +1368,15 @@ class ResearchEngine:
                     monitor_task = None
                     last_monitor = asyncio.get_running_loop().time()
                 if (monitor_task is None and not line.get("finish_requested") and current_project["status"] == "running"
-                        and run.get("state") == "running" and asyncio.get_running_loop().time() - last_monitor >= 5):
+                        and run.get("state") == "running"
+                        and asyncio.get_running_loop().time() - last_monitor >= IMPLEMENTATION_MONITOR_INTERVAL_SECONDS):
                     monitor_task = asyncio.create_task(self.monitor_run(state, run))
         finally:
             if monitor_task is not None:
                 if not monitor_task.done():
-                    monitor_task.cancel()
+                    finished = run.get("state", run.get("status")) in {
+                        "completed", "succeeded", "failed", "execution_failed", "early_stopped"}
+                    monitor_task.cancel("monitor_run_finished" if finished else None)
                 await asyncio.gather(monitor_task, return_exceptions=True)
         if run.get("state") == "unknown":
             raise RuntimeBlocked("runner_unknown", "正式实验状态未知，保留资源并等待对账，禁止重复启动")
@@ -1431,7 +1459,7 @@ class ResearchEngine:
         spec = self.spec(state)
         submission = {"cycle_id": state["cycle_id"], "line_id": state["line_id"], "spec_id": spec.spec_id, "spec_version": spec.version,
             "code_version": impl["code_version"], "code_versions": [item["code_version"] for item in implementations], "run_ids": [item.get("experiment_run_id", item["id"]) for item in runs], "runs": runs, "spec": spec.model_dump(), "run": run,
-            "actual_config": impl["actual_config"], "artifacts": artifacts, "logs": collected, "run_logs": run_logs, "status": "awaiting_verification",
+            "artifacts": artifacts, "logs": collected, "run_logs": run_logs, "status": "awaiting_verification",
             "runtime_assessments": self.store.list("run_assessment", state["research_id"], spec_id=state["spec_id"]),
             "verification_contract_version": 2,
             "memory_retries": [d for d in self.store.list("memory_retry", state["research_id"]) if d.get("spec_id") == state["spec_id"]],

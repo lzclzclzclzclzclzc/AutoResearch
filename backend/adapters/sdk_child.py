@@ -15,6 +15,7 @@ from pathlib import Path
 import psutil
 
 from backend.adapters.model_errors import classify_model_failure
+from backend.adapters.runtime_diagnostics import diagnostic_message, exception_diagnostics
 from backend.adapters.token_limits import SEARCH_OUTPUT_TOKENS, output_tokens, truncated_output_error
 
 
@@ -67,15 +68,13 @@ def contain_windows_runtime():
 
 
 def main():
-    payload = json.loads(sys.stdin.readline())
-    secret = payload.pop("api_key")
-    patch = Path(payload["home"]) / "autoresearch-policy.patch.yml"
-    content = policy_text(payload.get("role"))
-    if payload.get("plugin_entry"):
-        entry = Path(payload["plugin_entry"]).resolve().as_posix().replace("'", "''")
-        content += f"- insert:\n    - id: autoresearch-tools\n      name: '{entry}'\n"
-    patch.write_text(content, encoding="utf-8")
+    payload, secret, phase = {}, None, "read_payload"
+    native_start_attempted = False
     stop = threading.Event()
+    def stage(value):
+        nonlocal phase
+        phase = value
+        emit({"type": "runtime_phase", "phase": value})
     def watchdog():
         until = time.monotonic() + payload["timeout"]
         while not stop.wait(0.3):
@@ -90,10 +89,33 @@ def main():
                     except psutil.NoSuchProcess:
                         pass
                 os._exit(75)
-    threading.Thread(target=watchdog, daemon=True).start()
     try:
-        job_handle = contain_windows_runtime()
+        payload = json.loads(sys.stdin.readline())
+        secret = payload.pop("api_key")
+        stage("prepare_profile")
+        patch = Path(payload["home"]) / "autoresearch-policy.patch.yml"
+        content = policy_text(payload.get("role"))
+        if payload.get("plugin_entry"):
+            entry = Path(payload["plugin_entry"]).resolve().as_posix().replace("'", "''")
+            content += f"- insert:\n    - id: autoresearch-tools\n      name: '{entry}'\n"
+        patch.write_text(content, encoding="utf-8")
+        threading.Thread(target=watchdog, daemon=True).start()
+        stage("contain_runtime")
+        if payload.get("runtime_job_name"):
+            from backend.adapters.runtime_job import attach_runtime_job
+            attach_runtime_job(payload["runtime_job_name"])
+            job_handle = None
+        else:
+            job_handle = contain_windows_runtime()
+        if payload.get("runtime_protocol") == 1:
+            emit({"type": "runtime_ready", "execution_attempt_id": payload["execution_attempt_id"]})
+            start = json.loads(sys.stdin.readline())
+            if start != {"type": "runtime_start", "execution_attempt_id": payload["execution_attempt_id"]}:
+                raise RuntimeError("Invalid SDK runtime start authorization")
+        stage("load_sdk")
         from deepseek_harness import DeepSeekHarness
+        stage("start_runtime")
+        native_start_attempted = True
         with DeepSeekHarness(profile="sdk", dsh_home=payload["home"], cwd=payload["workspace"],
                 dsh_bin=payload.get("dsh_bin"),
                 patches=(str(patch.resolve()),), provider="deepseek-official", model=payload["model"],
@@ -106,25 +128,36 @@ def main():
                      "AUTORESEARCH_PRIVATE_TURN": "1" if payload.get("auxiliary") else "0",
                      **({"DSH_PERMISSION_MODE": "danger-full-access"} if payload.get("role") == "watchdog" else {})},
                 shutdown_timeout_seconds=1.0) as harness:
+            stage("resume_session" if payload["resume"] else "start_session")
             session = harness.resume_session(payload["session_id"]) if payload["resume"] else harness.start_session(payload["session_id"])
             def notification(item):
                 emit({"type": "notification", "method": item.method, "payload": item.payload})
+            stage("run_turn")
             result = session.run(payload["prompt"], on_notification=notification)
-            if result.finish_reason == "max-tokens":
-                emit({"type": "error", **truncated_output_error()})
-                return 1
-            if result.finish_reason != "completed":
-                emit({"type": "error", **classify_model_failure(result.events)})
-                return 1
-            emit({"type": "result", "final_response": result.final_response,
-                  "finish_reason": result.finish_reason, "actual_model": "unknown"})
+            stage("close_runtime")
+        stage("read_result")
+        if result.finish_reason == "max-tokens":
+            emit({"type": "error", **truncated_output_error()})
+            return 1
+        if result.finish_reason != "completed":
+            emit({"type": "error", **classify_model_failure(result.events)})
+            return 1
+        emit({"type": "result", "final_response": result.final_response,
+              "finish_reason": result.finish_reason, "actual_model": "unknown"})
     except Exception as error:
-        # SDK exceptions may contain provider headers; never echo raw exception.
+        # Preserve useful public SDK diagnostics, excluding credentials, prompts,
+        # URL access parameters, locals and arbitrary exception.data objects.
         if isinstance(error, TimeoutError):
             failure = classify_model_failure([{"type": "finish", "reason": {"kind": "error", "failure": {"code": "TIMEOUT"}}}])
         else:
-            failure = {"code": "dsh_runtime_error", "message": "DSH 启动或执行失败，请检查本地运行时和模型配置。",
+            failure = {"code": "dsh_runtime_error", "message": "DSH 运行时异常。",
                 "http_status": None, "provider_error_code": None}
+        private = (secret, payload.get("gateway_token"), payload.get("prompt")) if isinstance(payload, dict) else (secret,)
+        details = exception_diagnostics(error, phase, private)
+        failure.update(diagnostics=details, message=diagnostic_message(failure["message"], details))
+        if isinstance(payload, dict) and payload.get("runtime_protocol") == 1:
+            failure.update(runtime_never_started=not native_start_attempted,
+                execution_attempt_id=payload.get("execution_attempt_id"))
         emit({"type": "error", **failure})
         return 1
     finally:

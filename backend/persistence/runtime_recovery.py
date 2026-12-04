@@ -5,9 +5,27 @@ from datetime import datetime, timedelta, timezone
 class RuntimeRecoveryStoreMixin:
     def retry_failed_tasks(self, research_id):
         """Human retry refreshes externally blocked or exhausted arbitration scenes."""
+        from backend.persistence.store import now
         with self.connect(True) as c:
-            self.assert_progress(self._project(c, research_id))
-            for task in self.list("task", research_id):
+            project = self._project(c, research_id)
+            self.assert_progress(project)
+            tasks = self.list("task", research_id)
+            if ((project.get("error") or {}).get("code") == "report_missing"
+                    and not any(task["kind"] == "paper" and task["status"] in
+                        {"pending", "running", "retry_wait", "waiting_recovery", "failed", "blocked"} for task in tasks)):
+                # A completed graph would just replay its cached result. Preserve
+                # terminal history and give an explicit human retry a fresh thread.
+                papers = [task for task in tasks if task["kind"] == "paper"
+                    and task["id"] in project["error"].get("task_ids", [])]
+                if papers and not any(report.get("status") == "completed" for report in self.list("report", research_id)):
+                    prior = papers[-1]
+                    task_id = prior["id"] + ":report-retry"
+                    if not self._get(c, "task", task_id):
+                        self._put(c, "task", task_id, {"kind": "paper", "payload": prior["payload"],
+                            "status": "pending", "created_at": now(), "attempt": 0,
+                            "control_generation": project["control_generation"], "report_retry_of": prior["id"]}, research_id)
+                        self._emit(c, research_id, "task.report_retry", {"task_id": task_id, "prior_task_id": prior["id"]})
+            for task in tasks:
                 if task["status"] not in {"failed", "blocked"}:
                     continue
                 changes = {"status": "pending", "owner": None, "error": None,
@@ -82,7 +100,8 @@ class RuntimeRecoveryStoreMixin:
         with self.connect(True) as c:
             project = self._project(c, research_id)
             aggregate_block = project.get("blocked_reason") == "all_lines_blocked" and (project.get("error") or {}).get("code") == "all_lines_blocked"
-            if project["status"] != "running" and not (project["status"] == "blocked" and aggregate_block):
+            report_block = project.get("blocked_reason") == "report_missing" and (project.get("error") or {}).get("code") == "report_missing"
+            if project["status"] != "running" and not (project["status"] == "blocked" and (aggregate_block or report_block)):
                 return project
             self.assert_progress(project)
             docs = [(row[0], json.loads(row[1])) for row in c.execute("SELECT kind,data FROM documents WHERE research_id=? AND kind IN ('task','line','run','light_job')", (research_id,))]
@@ -90,7 +109,11 @@ class RuntimeRecoveryStoreMixin:
             lines = [v for k, v in docs if k == "line"]
             live = any(t["status"] in {"pending", "running", "retry_wait"} for t in tasks) or any(
                 k in {"run", "light_job"} and v.get("state") in {"starting", "running", "registered"} for k, v in docs)
-            if aggregate_block and live:
+            report_retry = report_block and any(task.get("kind") == "paper"
+                and task["status"] in {"pending", "running", "retry_wait"} for task in tasks)
+            report_recovered = report_block and any(report.get("status") == "completed"
+                for report in self.list("report", research_id))
+            if (aggregate_block and live) or report_retry or report_recovered:
                 result = self._update_project(c, research_id, status="running", blocked_reason=None, error=None)
                 self._emit(c, research_id, "research.resumed", {"reason": "automatic_recovery", "deadline_at": project.get("deadline_at")})
                 return result

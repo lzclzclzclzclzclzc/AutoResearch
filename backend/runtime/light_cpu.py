@@ -58,8 +58,14 @@ class LightCpuService:
         self.closed=threading.Event()
         self.lock=threading.RLock()
         self.creation_lock=threading.RLock()
+        from .light_cpu_dsh import DshLightCpuProtocol
+        self.dsh = DshLightCpuProtocol(self)
         for job in resources.light_jobs():
             self.jobs[job["execution_id"]]=job
+            if job.get("execution_backend") == "dsh":
+                # The SDK/DSH owner outlives this Runner. Its launch claim and
+                # reservation remain intact until its own exit is proven.
+                continue
             self._restored.add(job["execution_id"])
             # Even terminal rows may precede a lost Control completion ACK.
             job["reconciliation_pending"]=True
@@ -75,6 +81,9 @@ class LightCpuService:
         if pid is None and created is None:
             return True
         return bool(pid and created is not None and identity_alive(pid,created))
+
+    def operation(self, payload: dict) -> dict:
+        return self.dsh.operation(payload)
 
     def execute(self,payload:dict)->dict:
         from backend.persistence.store import Store
@@ -221,12 +230,15 @@ class LightCpuService:
             job["log_artifact"]=store.register_artifact(job["research_id"],job["log_path"],"text/plain",kind="light_cpu_log",line_id=line_id)
         if job.get("state")=="completed":
             directory = Path(job["workspace_dir"])
-            internal = {"analysis.py", "run_numeric.py", "inputs.json", "stdout.log"}
+            internal = {"analysis.py", "run_numeric.py", "inputs.json", "stdout.log",
+                "dsh-context.json", "bootstrap.claim", "bootstrap.receipt.json", "bootstrap.error.json",
+                "launch-gate.json", "cancel.json"}
             outputs = []
             for path in sorted(directory.rglob("*")):
                 if (not path.is_file() or not path.resolve().is_relative_to(directory.resolve())
                         or path.relative_to(directory).parts[0] in {"evidence", "__pycache__"}
-                        or path.relative_to(directory).as_posix() in internal):
+                        or path.relative_to(directory).as_posix() in internal
+                        or any(path.name.startswith(name + ".") for name in internal)):
                     continue
                 import mimetypes
                 outputs.append(store.register_artifact(job["research_id"], path,
@@ -247,6 +259,8 @@ class LightCpuService:
                 self.cancel_parent(job["parent_execution_id"])
 
     def _exit_proven(self, job):
+        if job.get("execution_backend") == "dsh":
+            return job.get("process_tree_exited") is True
         if job.get("process_tree_exited"):
             return True
         if job.get("pid"):
@@ -264,6 +278,8 @@ class LightCpuService:
         return job.get("process_creation_started") is False or os.name == "nt"
 
     def _reconcile_job(self, job):
+        if job.get("execution_backend") == "dsh":
+            return
         job["reconciliation_pending"]=True
         try:
             if not self._exit_proven(job):
@@ -294,6 +310,7 @@ class LightCpuService:
 
     def _reconcile_pending(self):
         while not self.closed.wait(.5):
+            self.dsh.maintain()
             with self.lock:
                 pending=[job for job in self.jobs.values() if job.get("reconciliation_pending")
                     and job["execution_id"] not in self._active]
@@ -302,6 +319,7 @@ class LightCpuService:
 
     def cancel_parent(self,parent_execution_id:str)->dict:
         self.cancelled_parents.add(parent_execution_id)
+        self.dsh.cancel_matching(lambda job: job.get("parent_execution_id") == parent_execution_id, "parent_cancelled")
         with self.creation_lock:
             targets=[(eid,p) for eid,p in self.processes.items() if self.jobs[eid].get("parent_execution_id")==parent_execution_id]
         for eid,process in targets:
@@ -310,6 +328,7 @@ class LightCpuService:
 
     def stop_project(self,research_id:str,reason:str="user_requested"):
         self.stopped.add(research_id)
+        self.dsh.cancel_matching(lambda job: job["research_id"] == research_id, reason)
         with self.creation_lock:
             processes=[p for eid,p in self.processes.items() if self.jobs[eid]["research_id"]==research_id]
         for process in processes:
@@ -325,3 +344,4 @@ class LightCpuService:
             process.terminate()
             process.close()
         self.maintenance.join(timeout=1)
+        self.dsh.close()

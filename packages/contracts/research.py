@@ -318,12 +318,10 @@ class Implementation(Contract):
     files: dict[str, str]
     entrypoint: str
     arguments: list[str] = Field(default_factory=list)
-    actual_config: dict[str, Any] | None = None
     cpu_cores: int = Field(default=1, ge=1)
     memory_mb: int = Field(default=256, ge=64)
     gpu_count: int = Field(default=0, ge=0)
     estimated_seconds: int = Field(default=60, ge=1)
-    dependencies: list[str] = Field(default_factory=list)
 
 
 class ExecutionCheck(Contract):
@@ -391,30 +389,23 @@ class BossReview(Review):
 class ResourceAdvice(Contract):
     content_markdown: str
     priority: int = 0
-    reason: str
 
 
 class MonitorDecision(Contract):
     content_markdown: str
     request_early_stop: bool
     rule_id: str | None = None
-    rationale: str
     evidence_log_hash: str
-    limitations: list[str] = Field(default_factory=list)
 
 
 class RunAssessment(Contract):
     content_markdown: str
     action: Literal["package", "repair_implementation", "request_spec_revision"]
-    rationale: str
-    proposed_changes: list[str] = Field(default_factory=list)
 
 
 class StageReport(Contract):
     title: str
     content_markdown: str
-    evidence_ids: list[str]
-    limitations: list[str]
 
 
 ArbitrationAction = Literal["select_candidate", "repair_output", "request_revision", "request_evidence",
@@ -460,9 +451,7 @@ class ArbitrationRequest(Contract):
 class DecompositionPart(Contract):
     model_config = ConfigDict(extra="ignore", strict=True)
     part_id: str = Field(min_length=1)
-    target_role: str
     instructions: str = Field(min_length=1)
-    input_refs: list[str] = Field(default_factory=list)
     output_schema: dict[str, Any]
     allowed_write_paths: list[str] = Field(min_length=1)
     depends_on: list[str] = Field(default_factory=list)
@@ -480,7 +469,6 @@ class DecompositionPlan(Contract):
     parts: list[DecompositionPart] = Field(min_length=1, max_length=8)
     merge_plan: MergePlan
     invariants: dict[str, Any] = Field(default_factory=dict)
-    acceptance_checks: list[str] = Field(min_length=1)
 
     @model_validator(mode="after")
     def bounded_dag(self):
@@ -507,8 +495,6 @@ class DecompositionPlan(Contract):
         for part in self.parts:
             if len(set(part.depends_on)) != len(part.depends_on):
                 raise ValueError("Repeated dependency")
-            if part.target_role not in {r.value for r in Role if r != Role.GOD}:
-                raise ValueError("Decomposition must use an existing research role")
             depth(part.part_id)
             for path in part.allowed_write_paths:
                 if not path.startswith("/") or ".." in path.split("/") or "\\" in path:
@@ -534,7 +520,6 @@ class GodDecisionBase(Contract):
     rationale: str = Field(min_length=1)
     evidence_refs: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
-    unresolved_issue_ids: list[str] = Field(default_factory=list)
 
 
 class SelectCandidateDecision(GodDecisionBase):
@@ -547,15 +532,28 @@ class RepairOutputDecision(GodDecisionBase):
     action: Literal["repair_output"]
     target_schema_hash: str
     output: dict[str, Any]
-    source_fields: list[str] = Field(default_factory=list)
 
 
 class RequestRevisionDecision(GodDecisionBase):
     action: Literal["request_revision"]
     target_role: str
     instructions: str = Field(min_length=1)
-    allowed_changes: list[str] = Field(min_length=1)
-    acceptance_checks: list[str] = Field(min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def retain_legacy_constraints(cls, value):
+        if not isinstance(value, dict) or not isinstance(value.get("instructions"), str) or not value["instructions"]:
+            return value
+        sections = [value["instructions"]]
+        for field, title in (("allowed_changes", "Allowed changes"), ("acceptance_checks", "Acceptance checks")):
+            if field not in value:
+                continue
+            items = value[field]
+            if not isinstance(items, list) or any(not isinstance(item, str) for item in items):
+                raise ValueError("Legacy revision constraints must be lists of strings")
+            if items:
+                sections.append(title + ":\n" + "\n".join("- " + item for item in items))
+        return {**value, "instructions": "\n\n".join(sections)}
 
 
 class RequestEvidenceDecision(GodDecisionBase):
@@ -592,17 +590,6 @@ class GodDecision(RootModel[Annotated[SelectCandidateDecision | RepairOutputDeci
         Field(discriminator="action")]]):
     """The serialized representation is the flat, discriminated action object."""
     pass
-
-
-def assert_spec_unchanged(spec: ExperimentSpec, implementation: Implementation) -> None:
-    if implementation.actual_config is not None and implementation.actual_config != spec.fixed:
-        actual = implementation.actual_config
-        added = sorted(set(actual) - set(spec.fixed))
-        missing = sorted(set(spec.fixed) - set(actual))
-        changed = sorted(k for k in set(actual) & set(spec.fixed) if actual[k] != spec.fixed[k])
-        raise ValueError("spec_revision_required: actual scientific configuration differs from frozen fixed fields; "
-            f"unexpected keys={added[:20]!r}; missing keys={missing[:20]!r}; changed keys={changed[:20]!r}. "
-            "Return actual_config exactly as spec.fixed and keep the source code consistent with it.")
 
 
 def validate_vote(vote: dict, voter_id: str, members: list[str], candidates: set[str]) -> None:

@@ -8,7 +8,7 @@ from backend.adapters.dsh import RuntimeBlocked
 from packages.contracts.research import digest
 
 
-def normalize_operations(final_output, next_step, lines):
+def normalize_operations(final_output, next_step, lines, source_line_id=None):
     """Resolve user-facing targets and reject conflicts before any vote or effect."""
     catalog = {}
     for line in lines:
@@ -17,6 +17,8 @@ def normalize_operations(final_output, next_step, lines):
                 catalog.setdefault(name, []).append(line["line_id"])
 
     def target(value):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("Boss 操作 target 必须是非空的研究线 ID 或名称字符串")
         matches = set(catalog.get(value, []))
         if len(matches) != 1:
             raise ValueError(f"Boss 操作须选择目录中明确的一条研究线：{value}")
@@ -26,9 +28,10 @@ def normalize_operations(final_output, next_step, lines):
     if next_step == "report":
         raw = [{"operation": "report"}]
     elif next_step == "finish_lines":
-        raw = [{"operation": "finish_line", "target": item} for item in final_output.get("targets", [])]
-        if not raw:
-            raise ValueError("结束研究线必须明确提供 targets")
+        targets = final_output.get("targets", [])
+        if not isinstance(targets, list) or not targets:
+            raise ValueError("结束研究线 targets 必须是非空的研究线 ID 或名称列表")
+        raw = [{"operation": "finish_line", "target": item} for item in targets]
     elif next_step == "finish_project":
         if raw:
             raise ValueError("结束项目不能同时启动新的操作")
@@ -40,8 +43,8 @@ def normalize_operations(final_output, next_step, lines):
         if not isinstance(item, dict):
             raise ValueError("Boss operation 必须是对象")
         kind = item.get("operation")
-        if kind not in {"research", "change_direction", "finish_line", "report"}:
-            raise ValueError("未知的 Boss operation")
+        if not isinstance(kind, str) or kind not in {"research", "change_direction", "finish_line", "report"}:
+            raise ValueError("Boss operation 必须是 research、change_direction、finish_line 或 report 字符串")
         operation = {"operation": kind}
         if kind != "report":
             identity = target(item.get("target"))
@@ -64,6 +67,14 @@ def normalize_operations(final_output, next_step, lines):
         if fingerprint not in seen:
             seen.add(fingerprint)
             result.append(operation)
+    source = next((line for line in lines if line["line_id"] == source_line_id), None)
+    if (source and source.get("phase") == "waiting_boss" and not source.get("finish_requested")
+            and source_line_id not in by_line):
+        raise ValueError(
+            f"提交来源研究线 {source_line_id} 正在 waiting_boss，必须明确后续处置。"
+            "仅 report 只生成阶段报告，不能处置该线；请选择 dispatch 并在 operations 中为该线提供 "
+            "research（继续）、change_direction（新 objective）或 finish_line（结束），可同时添加 report；"
+            "或选择 finish_lines 并将该线列入 targets，或明确 finish_project。")
     return result
 
 
@@ -113,7 +124,8 @@ class BossOperationService:
             next_step = saved["next_step"]
         else:
             final_output, next_step = discussion["final_output"], discussion["next_step"]
-            operations = normalize_operations(final_output, next_step, context["lines"])
+            operations = normalize_operations(final_output, next_step, context["lines"],
+                context.get("line_id") or task.get("payload", {}).get("line_id"))
             # The immutable whole plan precedes every individual effect.
             with self.store.connect(True) as connection:
                 saved = self.store._get(connection, "boss_operation_plan", task_id)

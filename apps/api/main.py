@@ -17,7 +17,7 @@ import httpx
 from fastapi import FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from apps.api.arbitration_views import request_detail, request_list
 from apps.api.export_views import export_artifacts, export_records
@@ -52,12 +52,19 @@ class Research(Input):
     description: str = Field(default="", max_length=50000)
     team: dict | None = None
     provider_config_id: str = "deepseek-default"
-    resource_profile_id: str = "local-default"
     max_runtime_seconds: int | None = Field(default=None, ge=1, le=31536000)
     mode: Literal["live", "demo"] = "live"
     workspace_path: str | None = Field(default=None, max_length=4000)
     model_concurrency: int | None = Field(default=None, ge=1)
     experiment_concurrency: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_legacy_resource_profile(cls, value):
+        if isinstance(value, dict):
+            value = dict(value)
+            value.pop("resource_profile_id", None)
+        return value
 
     @field_validator("topic")
     @classmethod
@@ -376,6 +383,7 @@ def create_app(data_dir: str | Path | None = None, control_client=None, *, testi
         s = store()
         values = body.model_dump(exclude_none=True)
         values["client_request_id"] = request_id(request, body)
+        request_payload = dict(values)
         values["_client_payload_hash"] = hashlib.sha256(canonical(values).encode()).hexdigest()
         # Validate nested team with the same strict field rules as the settings page.
         merged = {**DEFAULT_TEAM, **(s.get("settings", "team") or {}), **(body.team or {})}
@@ -390,7 +398,7 @@ def create_app(data_dir: str | Path | None = None, control_client=None, *, testi
             if not path.is_dir():
                 raise StoreError("workspace_not_found", "指定的本机工作区目录不存在", 422)
             values["workspace_path"] = str(path)
-        p = s.create_project(values)
+        p = s.create_project(values, request_payload=request_payload)
         return {**_public(p), "topology": s.get("topology", p["id"])}
 
     @app.get("/api/research")
@@ -408,8 +416,7 @@ def create_app(data_dir: str | Path | None = None, control_client=None, *, testi
             "mode": project["mode"], "team": {key: team[key] for key in DEFAULT_TEAM if key in team},
             "max_runtime_seconds": project["max_runtime_seconds"],
             "model_concurrency": team["model_concurrency"], "experiment_concurrency": team["experiment_concurrency"],
-            "provider_config_id": project["provider_config_id"],
-            "resource_profile_id": project["config_snapshot"].get("resource_profile_id", "local-default")}
+            "provider_config_id": project["provider_config_id"]}
 
     @app.delete("/api/research/{research_id}")
     def delete_research(research_id: str, request: Request, client_request_id: str | None = None):

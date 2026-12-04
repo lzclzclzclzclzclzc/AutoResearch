@@ -39,5 +39,5 @@ def validate_discussion_handoff(role, output, context, next_step=None):
             "deadline_at": context["deadline_at"]})
     if role == "boss" and next_step is not None:
         from backend.graphs.boss_operations import normalize_operations
-        normalize_operations(output, next_step, context["lines"])
+        normalize_operations(output, next_step, context["lines"], context.get("line_id"))
     return output

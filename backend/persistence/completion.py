@@ -1,0 +1,157 @@
+"""Report-backed project completion, with durable, idempotent Paper admission."""
+import json
+
+
+class ProjectCompletionStoreMixin:
+    def _completion_context(self, connection, research_id):
+        project = self._project(connection, research_id)
+        documents = {}
+        for row in connection.execute(
+                "SELECT kind,data FROM documents WHERE research_id=? "
+                "AND kind IN ('line','task','report')", (research_id,)):
+            documents.setdefault(row[0], []).append(json.loads(row[1]))
+        lines, tasks = documents.get("line", []), documents.get("task", [])
+        idle = (project["status"] == "running" and bool(lines)
+            and all(line["phase"] == "completed" for line in lines)
+            and not any(task["status"] in {"pending", "running", "waiting_recovery", "retry_wait"}
+                for task in tasks))
+        return project, documents, idle
+
+    def advance_project_completion(self, research_id, control):
+        """Finish only with a published report; otherwise admit one missing Paper.
+
+        This is the common gate for both explicit Boss completion and separately
+        finished lines. Failed or cancelled Paper work remains recoverable instead
+        of being mistaken for a published report or spawning an unbounded retry.
+        """
+        from backend.persistence.store import StoreError, now
+
+        project = self.project(research_id)
+        if project["status"] != "running":
+            return {"status": "not_ready"}
+        generation = project["control_generation"]
+        try:
+            allowed = control.allows_progress(research_id, generation)
+        except Exception:
+            return {"status": "awaiting_confirmation_sync"}
+        with self.connect() as connection:
+            current, documents, idle = self._completion_context(connection, research_id)
+            published = any(report.get("status") == "completed" for report in documents.get("report", []))
+        if idle and published:
+            # Control arbitrates stop versus completion and acknowledges durable
+            # completion before the business projection. Replays cover a DB failure.
+            return self._complete_reported_project(research_id, generation, control)
+        if not allowed:
+            return {"status": "not_ready"}
+        key = f"completion-report:{research_id}:{generation}"
+        with self.connect(True) as connection:
+            project, documents, idle = self._completion_context(connection, research_id)
+            if not idle:
+                return {"status": "not_ready"}
+            try:
+                self.assert_progress(project, generation)
+            except StoreError:
+                return {"status": "not_ready"}
+            if any(report.get("status") == "completed" for report in documents.get("report", [])):
+                return {"status": "not_ready"}
+            papers = [task for task in documents.get("task", []) if task["kind"] == "paper"]
+            if papers:
+                error = {"code": "report_missing",
+                    "message": "Paper 任务未成功发布报告，请恢复报告任务后完成研究",
+                    "task_ids": [task["id"] for task in papers]}
+                self._update_project(connection, research_id, status="blocked",
+                    blocked_reason="report_missing", error=error)
+                self._emit(connection, research_id, "research.blocked",
+                    {"reason": "report_missing", "error": error})
+                return {"status": "blocked"}
+            existing = connection.execute(
+                "SELECT * FROM business_operations WHERE unique_key=?", (key,)).fetchone()
+            if existing:
+                operation = dict(existing)
+                candidate = json.loads(operation["payload"])
+            else:
+                def records(kind):
+                    return [json.loads(row[0]) for row in connection.execute(
+                        "SELECT data FROM documents WHERE kind=? AND research_id=?", (kind, research_id))]
+                candidate = {"generation": generation, "created_at": now(),
+                    "snapshot_id": f"{research_id}:completion:{generation}:report",
+                    "snapshot": {"source": "automatic_project_completion",
+                        "submissions": records("submission"), "verifications": records("verification"),
+                        "cycle_history": records("cycle"), "lines": documents["line"],
+                        "notice": "全部研究线已结束；系统补建综合报告。仅提交包和验证记录代表已提交成果。"}}
+                operation = self._stage(connection, research_id, "completion_report", key, candidate)
+        return self._materialize_completion_report(operation, candidate, control)
+
+    def _complete_reported_project(self, research_id, generation, control):
+        from backend.persistence.store import now
+
+        try:
+            receipt = control.complete_project(research_id, control_generation=generation)
+        except Exception:
+            return {"status": "awaiting_confirmation_sync"}
+        if not receipt.get("completed") or not receipt.get("completion_persisted") or receipt.get("stopped"):
+            return {"status": "not_ready"}
+        with self.connect(True) as connection:
+            project, documents, idle = self._completion_context(connection, research_id)
+            if (not idle or project["control_generation"] != generation or not any(
+                    report.get("status") == "completed" for report in documents.get("report", []))):
+                return {"status": "not_ready"}
+            self._update_project(connection, research_id, status="completed",
+                completed_at=receipt.get("completed_at", now()))
+            self._emit(connection, research_id, "research.completed", {})
+            return {"status": "completed"}
+
+    def _materialize_completion_report(self, operation, candidate, control):
+        from backend.persistence.reporting import report_artifacts
+        from backend.persistence.store import StoreError, canonical
+
+        if operation["status"] == "applied":
+            return json.loads(operation["result"])
+        research_id, generation = operation["research_id"], candidate["generation"]
+        receipt = self._confirm(operation, generation, control)
+        if not receipt:
+            return {"status": "awaiting_confirmation_sync"}
+        try:
+            allowed = control.allows_progress(research_id, generation)
+        except Exception:
+            return {"status": "awaiting_confirmation_sync"}
+        with self.connect(True) as connection:
+            current = connection.execute(
+                "SELECT status,result FROM business_operations WHERE id=?", (operation["id"],)).fetchone()
+            if current["status"] == "applied":
+                return json.loads(current["result"])
+            project, documents, idle = self._completion_context(connection, research_id)
+            def settle(status):
+                result = {"status": status}
+                connection.execute("UPDATE business_operations SET status='applied',receipt=?,result=? WHERE id=?",
+                    (canonical(receipt), canonical(result), operation["id"]))
+                return result
+            try:
+                self.assert_progress(project, generation)
+            except StoreError:
+                return settle("cancelled")
+            # Recheck after confirmation: a stop, resumed line, or explicit Boss
+            # report may have won the race. No model work is admitted in that case.
+            if not allowed or project["status"] != "running":
+                return {"status": "not_ready"}
+            if any(report.get("status") == "completed" for report in documents.get("report", [])) or any(
+                    task["kind"] == "paper" for task in documents.get("task", [])):
+                return settle("superseded")
+            if not idle:
+                return {"status": "not_ready"}
+            snapshot_id, frozen = candidate["snapshot_id"], candidate["snapshot"]
+            artifacts = report_artifacts(frozen, lambda identity: self._get(connection, "artifact", identity), research_id)
+            evidence_ids = [item["id"] for kind in ("submissions", "verifications") for item in frozen[kind]]
+            self._put(connection, "report_snapshot", snapshot_id, {"snapshot": frozen,
+                "evidence_ids": evidence_ids + [artifact["artifact_id"] for artifact in artifacts],
+                "artifacts": artifacts}, research_id)
+            self._put(connection, "task", snapshot_id, {"kind": "paper", "status": "pending",
+                "payload": {"snapshot_id": snapshot_id}, "created_at": candidate["created_at"],
+                "attempt": 0, "control_generation": generation,
+                "completion_operation_id": operation["id"]}, research_id)
+            result = {"status": "report_pending", "task_id": snapshot_id}
+            connection.execute("UPDATE business_operations SET status='applied',receipt=?,result=? WHERE id=?",
+                (canonical(receipt), canonical(result), operation["id"]))
+            self._emit(connection, research_id, "report.requested",
+                {"task_id": snapshot_id, "snapshot_id": snapshot_id, "reason": "project_completion"})
+            return result

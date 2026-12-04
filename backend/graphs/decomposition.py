@@ -9,8 +9,9 @@ from langgraph.types import interrupt
 
 from backend.adapters.dsh import ResearchStopped, RuntimeBlocked
 from backend.graphs.tasks import current_task, TaskSuspended, RecoveryOutcome
+from backend.graphs.recovery_schema import saved_target_schema
 from backend.persistence.store import now
-from packages.contracts.research import Contract, DecompositionPlan, Evidence, digest
+from packages.contracts.research import Contract, DecompositionPart, DecompositionPlan, Evidence, Role, digest
 from pydantic import Field
 
 
@@ -177,22 +178,25 @@ class DecompositionService:
         context = context or {}
         role = role or context.get("role")
         original = context.get("original_context", context)
-        if plan["target_schema_hash"] != digest(schema.model_json_schema()):
-            raise ValueError("Decomposition changed the original output contract")
-        if any(p["target_role"] != role for p in plan["parts"]):
-            raise ValueError("Recovery children cannot change the original role permissions")
+        target = schema.model_json_schema()
+        if plan["target_schema_hash"] != digest(target):
+            target = saved_target_schema(self.store, request, schema)
+            if plan["target_schema_hash"] != digest(target):
+                raise ValueError("Decomposition changed the original output contract")
+        if role not in {r.value for r in Role if r != Role.GOD}:
+            raise ValueError("Decomposition requires an existing original research role")
         for part in plan["parts"]:
             validate_fragment_schema(part["output_schema"])
             if len(json.dumps(part["output_schema"])) > 65536:
                 raise ValueError("Recovery part schema exceeds the bounded contract size")
             if plan["merge_plan"]["strategy"] == "json_fields":
-                allowed = schema.model_json_schema().get("properties", {})
+                allowed = target.get("properties", {})
                 if any(pointer_tokens(p)[0] not in allowed for p in part["allowed_write_paths"]):
                     raise ValueError("Part owns a field outside the original target contract")
         base = plan["merge_plan"]["base_output"]
         frozen = {k: original[k] for k in ("spec_id", "spec_version", "deadline_at", "spec_hash") if k in original}
         if "spec" in original:
-            frozen.update(spec_hash=digest(original["spec"]), actual_config=original["spec"].get("fixed"))
+            frozen.update(spec_hash=digest(original["spec"]))
         for key, value in frozen.items():
             target_key = "version" if key == "spec_version" else key
             if target_key in base and base[target_key] != value:
@@ -290,7 +294,8 @@ class DecompositionService:
             reusable = {}
             previous_plans = self.store.list("decomposition_plan", request["research_id"], recovery_chain_id=request["recovery_chain_id"])
             for previous in previous_plans:
-                if (previous["id"] == plan_id or digest(previous.get("context")) != digest(context) or
+                if (previous["id"] == plan_id or previous.get("role") != role or previous.get("agent_id") != agent_id or
+                        digest(previous.get("context")) != digest(context) or
                         previous["plan"]["invariants"] != plan["invariants"] or
                         previous["plan"]["target_schema_hash"] != plan["target_schema_hash"]):
                     continue
@@ -298,7 +303,7 @@ class DecompositionService:
                     # Dependencies can change the semantic input; only independent,
                     # exactly unchanged parts can be reused without another proof.
                     if child["status"] == "completed" and not child["part"]["depends_on"]:
-                        reusable[digest(child["part"])] = child
+                        reusable[digest(DecompositionPart.model_validate(child["part"]).model_dump())] = child
             with self.store.connect(True) as c:
                 stored = self.store._get(c, "decomposition_plan", plan_id)
                 if not stored:
@@ -320,6 +325,9 @@ class DecompositionService:
                     self.store._emit(c, request["research_id"], "task.decomposed", {"task_id": root["id"],
                         "arbitration_id": request["id"], "recovery_chain_id": request["recovery_chain_id"],
                         "plan_id": plan_id, "part_count": len(plan["parts"])}, line_id=options.get("line_id"))
+        # Historical plans used fields no longer present in the contract. Their
+        # persisted wait identity must survive normalization and process restarts.
+        token = stored["resume_token"]
         if request["status"] != "applied":
             await self.engine.arbitration.apply(request["id"], decision, effect_kind="decompose_task", payload={"plan_id": plan_id, "resume_token": token})
             self.store.patch("arbitration_request", request["id"], resolution_status="waiting_children", applied_action="decompose_task")
@@ -436,6 +444,9 @@ class DecompositionService:
             try:
                 result = merge_parts(plan["plan"], {identity: c["result"] for identity, c in by_id.items()})
                 schema = getattr(research, plan["target_schema_name"])
+                target = saved_target_schema(self.store, request, schema)
+                if digest(target) != digest(schema.model_json_schema()):
+                    validate_fragment(result, target)
                 result = self.engine.validate_recovery_output(rid, plan["agent_id"], schema, result, plan["context"])
             except (ValueError, AttributeError) as error:
                 self.store.patch("decomposition_plan", plan["id"], status="failed", errors=[str(error)])

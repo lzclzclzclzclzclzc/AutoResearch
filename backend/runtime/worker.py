@@ -16,7 +16,7 @@ from pathlib import Path
 from backend.adapters.dsh import ResearchStopped, RuntimeBlocked, kill_tree
 from backend.persistence.store import Store, now
 from backend.graphs.tasks import current_task, TaskSuspended
-from backend.runtime.recovery import retryable_failure, recover_infrastructure_tasks, execution_exit_proven
+from backend.runtime.recovery import retryable_failure, recover_infrastructure_tasks, execution_exit_proven, execution_process_exited
 
 
 @contextlib.contextmanager
@@ -222,19 +222,39 @@ async def retry_startup(operation, stop=None):
 
 
 async def reconcile_worker_executions(store):
+    import psutil
+
     for execution in store.list("execution"):
         if execution.get("status") in {"registered", "running", "unknown"}:
             pid = execution.get("pid")
-            confirmed = bool(pid) or execution.get("mode") == "demo"
+            receipt = {}
             if pid:
-                import psutil
-                if psutil.pid_exists(pid):
+                try:
                     process = psutil.Process(pid)
                     if abs(process.create_time() - execution.get("pid_create_time", -1)) < 0.1:
-                        confirmed = await asyncio.to_thread(kill_tree, pid)
-                    else:
-                        confirmed = False
-            store.patch("execution", execution["id"], status="interrupted" if confirmed else "unknown")
+                        await asyncio.to_thread(kill_tree, pid, receipt=receipt)
+                except (psutil.Error, OSError, TypeError, ValueError):
+                    # A disappeared or inaccessible owner never proves that
+                    # its native descendants have exited. Retain any snapshot.
+                    pass
+            if receipt:
+                receipt["process_tree"] = [
+                    *(execution.get("process_tree") or []), *(receipt.get("process_tree") or []),
+                ]
+                receipt["process_tree_complete"] = bool(
+                    execution.get("process_tree_complete") or receipt.get("process_tree_complete")
+                )
+                if (execution.get("runtime_containment") or {}).get("kind") == "windows_job":
+                    # The owner snapshot cannot account for already orphaned
+                    # Job members. Keep native Job accounting authoritative.
+                    receipt["process_tree_complete"] = False
+            identity = {**execution, **receipt}
+            confirmed = execution.get("mode") == "demo" or await asyncio.to_thread(
+                execution_process_exited, identity,
+            )
+            store.patch("execution", execution["id"], **receipt,
+                status="interrupted" if confirmed else "unknown",
+                exit_confirmed=confirmed, exit_reconciled=confirmed)
 
 
 async def run_worker(data_dir, control_url, runner_url):
@@ -310,7 +330,7 @@ async def run_worker(data_dir, control_url, runner_url):
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                failure = retryable_failure(error)
+                failure = retryable_failure(error, infrastructure_retries=task.get("infrastructure_retries", 0))
                 if failure:
                     deferred_retries[task["id"]] = (task, failure)
                     # Leave the running row recoverable if the retry write also
@@ -327,7 +347,7 @@ async def run_worker(data_dir, control_url, runner_url):
                         return
                     except Exception as recovery_error:
                         error = recovery_error
-                failure = retryable_failure(error)
+                failure = retryable_failure(error, infrastructure_retries=task.get("infrastructure_retries", 0))
                 if failure:
                     deferred_retries[task["id"]] = (task, failure)
                     return
@@ -376,7 +396,7 @@ async def run_worker(data_dir, control_url, runner_url):
                 # A retryable write can fail inside an exception handler too,
                 # including suspension and failure bookkeeping. Keep that task
                 # in the same durable recovery path after its execution exits.
-                failure = retryable_failure(error)
+                failure = retryable_failure(error, infrastructure_retries=task.get("infrastructure_retries", 0))
                 if not failure:
                     raise
                 deferred_retries[task["id"]] = (task, failure)
@@ -433,17 +453,15 @@ async def run_worker(data_dir, control_url, runner_url):
                         if claimed:
                             active[task["id"]] = asyncio.create_task(execute(claimed))
                     for project in store.projects():
+                        if project["status"] == "running" and all(line["phase"] == "completed" for line in store.lines(project["id"])):
+                            if not any(t["research_id"] == project["id"] and t["status"] in {"pending", "running", "waiting_recovery", "retry_wait"} for t in store.list("task")):
+                                await asyncio.to_thread(store.advance_project_completion, project["id"], control)
+                                project = store.project(project["id"])
                         if project["status"] in {"running", "blocked"}:
                             project = store.reconcile_project_liveness(project["id"])
                         if project["status"] == "pausing" and not any(t["research_id"] == project["id"] and t["status"] == "running" for t in store.list("task")):
                             store.update_project(project["id"], status="paused")
                             store.emit(project["id"], "research.paused", {"deadline_at": project["deadline_at"]})
-                        if project["status"] == "running" and all(line["phase"] == "completed" for line in store.lines(project["id"])):
-                            if not any(t["research_id"] == project["id"] and t["status"] in {"pending", "running", "waiting_recovery", "retry_wait"} for t in store.list("task")):
-                                store.update_project(project["id"], status="completed", completed_at=now())
-                                if hasattr(control, "complete_project"):
-                                    await asyncio.to_thread(control.complete_project, project["id"])
-                                store.emit(project["id"], "research.completed", {})
                     await watchdog.poll({task_id for task_id, task in active.items() if not task.done()})
                 except Exception as error:
                     # Busy or unavailable business storage never blocks the independent stop service.

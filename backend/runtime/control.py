@@ -194,7 +194,7 @@ class ControlSupervisor:
                 self.receipts[record["operation_id"]] = {**record, "persisted": True}
             elif record["kind"] == "complete":
                 self.projects[rid] = {**self.projects.get(rid, {}), **record, "enabled": False,
-                    "completed": True, "stopped": False, "control_epoch": self.epoch}
+                    "completed": True, "completion_persisted": True, "stopped": False, "control_epoch": self.epoch}
             elif record["kind"] == "execution":
                 self.executions[record["execution_id"]] = record
         # A new control epoch can never revive an old project, even without a stop record.
@@ -345,6 +345,8 @@ class ControlSupervisor:
         with self._lock:
             project = self.projects.setdefault(research_id, {"research_id": research_id,
                 "control_generation": 1, "deadline_at": 0})
+            if project.get("completed"):
+                return self.status(research_id)
             if project.get("stop_id"):
                 result = self.status(research_id)
                 repeat = True
@@ -373,18 +375,30 @@ class ControlSupervisor:
 
     stop = terminate
 
-    def complete_project(self, research_id: str, **_: Any) -> dict:
+    def complete_project(self, research_id: str, control_generation: int | None = None, **_: Any) -> dict:
         with self._lock:
             project = self.projects.get(research_id)
             if project is None:
                 raise ValueError("Unknown project")
-            if project.get("completed") or project.get("stopped"):
+            if project.get("stopped"):
                 return self.status(research_id)
-            if not self._allows_locked(research_id):
-                raise ControlUnavailable("Expired project cannot complete new research")
-            project.update(enabled=False, completed=True, completed_at=iso_now())
-            record = {**project, "kind": "complete", "record_id": f"complete-{research_id}", "control_seq": self._next()}
-        self.journal.append(record)
+            if control_generation is not None and project["control_generation"] != control_generation:
+                raise ControlUnavailable("Stale project generation cannot complete research")
+            if project.get("completed") and project.get("completion_persisted"):
+                return self.status(research_id)
+            if not project.get("completed"):
+                if not self._allows_locked(research_id):
+                    raise ControlUnavailable("Expired project cannot complete new research")
+                project.update(enabled=False, completed=True, completed_at=iso_now(),
+                    completion_persisted=False, completion_seq=self._next())
+            record = {**project, "kind": "complete", "record_id": f"complete-{research_id}",
+                "completion_persisted": True, "control_seq": project["completion_seq"]}
+        try:
+            self.journal.append(record).result(timeout=5)
+        except Exception as error:
+            raise ControlUnavailable("Project completion was not durable") from error
+        with self._lock:
+            project["completion_persisted"] = True
         return self.status(research_id)
 
     def _dispatch_stop(self, research_id: str) -> None:
@@ -533,8 +547,8 @@ class ControlClient:
         from urllib.parse import quote
         return _request(f"{self.base_url}/confirmations/{quote(operation_id,safe='')}",token=self.token).get("receipt")
 
-    def complete_project(self, research_id: str) -> dict:
-        return self._post("/complete-project", {"research_id": research_id})
+    def complete_project(self, research_id: str, control_generation: int | None = None) -> dict:
+        return self._post("/complete-project", {"research_id": research_id, "control_generation": control_generation})
 
     def register_supervisor(self, supervisor_id: str, stop_url: str) -> dict:
         return self._post("/register-supervisor", dict(supervisor_id=supervisor_id, stop_url=stop_url))

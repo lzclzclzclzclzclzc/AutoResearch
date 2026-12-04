@@ -19,6 +19,8 @@ from backend.persistence.arbitration_store import ArbitrationStoreMixin
 from backend.persistence.resilience import is_storage_busy
 from backend.persistence.runtime_recovery import RuntimeRecoveryStoreMixin
 from backend.persistence.discussion_store import DiscussionStoreMixin
+from backend.persistence.completion import ProjectCompletionStoreMixin
+from packages.prompts.roles import VERSION as PROMPT_VERSION
 
 
 _writer_locks = {}
@@ -57,7 +59,7 @@ DEFAULT_TEAM = {"n": 2, "m1": 2, "m2": 2, "k": 3, "boss_members": 3,
                 "max_runtime_seconds": 3600, "model_concurrency": 4, "experiment_concurrency": 1, "watchdog_interval_minutes": 10}
 
 
-class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMixin):
+class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMixin, ProjectCompletionStoreMixin):
     def __init__(self, data_dir: str | Path = "data"):
         self.data_dir = Path(data_dir).resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -289,7 +291,7 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
             matches.sort(key=lambda call: call["event_seq"], reverse=True)
             return {"items": matches[:limit][::-1], "next_cursor": str(matches[limit-1]["event_seq"]) if len(matches)>limit else None}
 
-    def create_project(self, payload):
+    def create_project(self, payload, *, request_payload=None):
         request_id = payload.get("client_request_id")
         request_hash = payload.get("_client_payload_hash") or hashlib.sha256(canonical(payload).encode()).hexdigest()
         if not request_id:
@@ -299,7 +301,15 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
             if row:
                 existing = json.loads(row[0])
                 if existing.get("request_hash") and existing["request_hash"] != request_hash:
-                    raise StoreError("idempotency_conflict", "同一创建请求 ID 不能用于不同研究内容")
+                    # Old API requests included the retired profile in their hash.
+                    # Rebuild only that historical shape, before team/path normalization.
+                    profile = existing.get("config_snapshot", {}).get("resource_profile_id")
+                    legacy_hash = None
+                    if request_payload is not None and profile is not None:
+                        legacy_payload = {**request_payload, "resource_profile_id": profile}
+                        legacy_hash = hashlib.sha256(canonical(legacy_payload).encode()).hexdigest()
+                    if existing["request_hash"] != legacy_hash:
+                        raise StoreError("idempotency_conflict", "同一创建请求 ID 不能用于不同研究内容")
                 return existing
             team = {**DEFAULT_TEAM, **(self._get(c, "settings", "team") or {}), **payload.get("team", {})}
             team.pop("id", None)
@@ -318,7 +328,7 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
                 "stop_reason": None, "memory_version": 0, "provider_config_id": provider_id,
                 "credential_version": provider.get("credential_version", 0), "workspace_path": payload.get("workspace_path"),
                 "config_snapshot": {"team": team, "provider": provider, "graph_version": "3",
-                    "tool_policy_version": "2", "prompt_version": "2.1", "resource_profile_id": payload.get("resource_profile_id", "local-default")}}
+                    "tool_policy_version": "2", "prompt_version": PROMPT_VERSION}}
             c.execute("INSERT INTO research_projects VALUES (?,?,?,?,?)",
                       (research_id, request_id, project["status"], 1, canonical(project)))
             topology = build_topology(team)
@@ -1253,6 +1263,10 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
                 continue
             payload = json.loads(operation["payload"])
             rid, kind = operation["research_id"], operation["kind"]
+            if kind == "completion_report":
+                applied = self._materialize_completion_report(operation, payload, ReceiptOnly())
+                result["applied" if applied.get("status") in {"report_pending", "cancelled", "superseded"} else "pending"].append(operation["id"])
+                continue
             if kind == "boss_effects":
                 try:
                     applied = self.apply_boss_effects(rid, payload["decision_task_id"], control=ReceiptOnly())
@@ -1519,6 +1533,7 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
                 candidate = {"decision_task_id": decision_task_id, "generation": project["control_generation"],
                     "targets": targets, "ending": ending, "action": action, "deadline_at": project.get("deadline_at"),
                     "report_snapshot": snapshot if snapshot is not None else {"decision": decision},
+                    "report_if_missing": action == "finish_project",
                     "request_report": bool(decision.get("request_report")), "created_at": now()}
                 operation = self._stage(c, research_id, "boss_effects", key, candidate)
         if control is None:
@@ -1572,7 +1587,14 @@ class Store(ArbitrationStoreMixin, RuntimeRecoveryStoreMixin, DiscussionStoreMix
                             "cycle_id": cycle_id, "completed_verify_rounds": 0}, line_id=identity, cycle_id=cycle_id)
                 task(cycle_id + ":line", "line", {"line_id": identity, "cycle_id": cycle_id, "direction_epoch": cycle["direction_epoch"]})
                 cycles.append(cycle_id)
-            if candidate["request_report"]:
+            request_report = candidate["request_report"]
+            if not request_report and candidate.get("report_if_missing", False):
+                # Check and create in this write transaction so concurrent finish
+                # decisions cannot each dispatch a first Paper. Any prior task counts.
+                request_report = c.execute(
+                    "SELECT 1 FROM documents WHERE kind='task' AND research_id=? "
+                    "AND json_extract(data,'$.kind')='paper' LIMIT 1", (research_id,)).fetchone() is None
+            if request_report:
                 from backend.persistence.reporting import report_artifacts
                 snapshot_id = decision_task_id + ":report"
                 frozen = candidate["report_snapshot"]

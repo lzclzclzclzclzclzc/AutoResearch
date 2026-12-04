@@ -209,7 +209,7 @@ class ResourceService:
     def _held(self, c) -> list[dict]:
         placeholders = ",".join("?" for _ in HELD)
         formal = [json.loads(row[0]) for row in c.execute(f"SELECT data FROM runtime_allocations WHERE state IN ({placeholders})", HELD)]
-        light = [json.loads(row[0]) for row in c.execute("SELECT data FROM runtime_light_jobs WHERE state IN ('starting','running','stopping','reconciling')")]
+        light = [json.loads(row[0]) for row in c.execute("SELECT data FROM runtime_light_jobs WHERE state IN ('starting','preparing','prepared','claimed','running','stopping','reconciling','finalizing')")]
         return formal + light
 
     def _expire(self, c, now: float) -> None:
@@ -359,6 +359,7 @@ class ResourceService:
             allocation.update(**binding, state="starting")
             run = {**allocation, "experiment_run_id": run_id, "run_id": run_id, "state": "starting",
                 "code_version": payload["code_version"], "command": payload.get("command"), "cwd": payload.get("cwd"),
+                "input_dir": payload.get("input_dir"),
                 "pid": None, "process_create_time": None, "verification_status": "verification_pending"}
             self._put_allocation(c, allocation)
             self._put_run(c, run)
@@ -461,6 +462,22 @@ class ResourceService:
                 raise ResourceConflict("Lightweight reservation requires process tree exit proof")
             c.execute("UPDATE runtime_light_jobs SET state=?,data=? WHERE id=?", (job["state"],json.dumps(job),job["execution_id"]))
             self._document(c,"light_cpu",job["execution_id"],job)
+
+    def record_light_cancellation(self, job: dict) -> dict:
+        """Fence a delayed admission without allocating memory or requiring progress."""
+        if job.get("state") != "cancelled" or job.get("process_creation_started") is not False:
+            raise ResourceConflict("Pre-admission cancellation requires a never-launched tombstone")
+        with self.connect(write=True) as c:
+            row = c.execute("SELECT data FROM runtime_light_jobs WHERE id=?", (job["execution_id"],)).fetchone()
+            if row:
+                previous = json.loads(row[0])
+                if previous["content_hash"] != job["content_hash"]:
+                    raise ResourceConflict("Lightweight execution ID was reused with changed content")
+                return previous
+            c.execute("INSERT INTO runtime_light_jobs VALUES(?,?,?,?)",
+                (job["execution_id"], job["research_id"], job["state"], json.dumps(job)))
+            self._document(c, "light_cpu", job["execution_id"], job)
+            return job
 
     def runs(self) -> list[dict]:
         with self.connect() as c:
@@ -658,6 +675,11 @@ class RunnerSupervisor:
             raise ControlUnavailable("Runner is waiting for previous executions to finish reconciliation")
         return self.light_cpu.execute(payload)
 
+    def light_cpu_operation(self, payload: dict) -> dict:
+        # The protocol performs admission only for new prepares and claims.
+        # Observation and cleanup remain available after the progress gate shuts.
+        return self.light_cpu.operation(payload)
+
     def cancel_light_execution(self,parent_execution_id:str)->dict:
         return self.light_cpu.cancel_parent(parent_execution_id)
 
@@ -728,7 +750,9 @@ class RunnerSupervisor:
                     raise ResourceConflict("Allocated GPU is unavailable or occupied externally")
                 if not physical_gpus[gpu].get("occupancy_known") or physical_gpus[gpu].get("process_ids"):
                     raise ResourceConflict("GPU occupancy is unknown or an external process holds the device")
-            environment = sanitized_environment(payload.get("env"), run.get("gpu_uuids"))
+            environment = sanitized_environment({**(payload.get("env") or {}),
+                "AUTORESEARCH_INPUT_DIR": run.get("input_dir") or "",
+                "AUTORESEARCH_WORKSPACE_DIR": str(Path(run["cwd"]).resolve())}, run.get("gpu_uuids"))
             log_path = Path(run["log_path"])
             log_path.parent.mkdir(parents=True, exist_ok=True)
             if not self.control.allows_progress(rid, run["control_generation"], self._control_epoch):
@@ -1103,6 +1127,9 @@ class RunnerClient:
         # The operation itself obeys the project deadline. HTTP timeout only detaches observation.
         return _request(f"{self.base_url}/light-cpu",payload,self.token,timeout=3600)
 
+    def light_cpu_operation(self, payload: dict) -> dict:
+        return _request(f"{self.base_url}/light-cpu-operation", payload, self.token, timeout=8)
+
     def cancel_light_execution(self,parent_execution_id:str)->dict:
         return _request(f"{self.base_url}/cancel-light-execution",{"parent_execution_id":parent_execution_id},self.token)
 
@@ -1175,6 +1202,10 @@ def create_app(data_dir: str | Path = "data", supervisor: RunnerSupervisor | Non
     @app.post("/light-cpu")
     def light_cpu(payload:dict):
         return service.run_light_cpu(payload)
+
+    @app.post("/light-cpu-operation")
+    def light_cpu_operation(payload: dict):
+        return service.light_cpu_operation(payload)
 
     @app.post("/cancel-light-execution")
     async def cancel_light_execution(payload:dict):
