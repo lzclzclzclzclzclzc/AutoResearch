@@ -5,7 +5,6 @@ import json
 import hashlib
 import secrets
 import threading
-import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from packages.contracts.research import digest
@@ -18,31 +17,30 @@ class ResearchToolArgumentError(ValueError):
     """Only deliberately public validation errors may be returned to a model."""
 
 
-def visible_markdown(raw: str) -> str:
-    """Decode only actually received characters of a JSON content_markdown value."""
-    if not raw.lstrip().startswith("{"):
-        return raw
-    match = re.search(r'"content_markdown"\s*:\s*"', raw)
-    if not match:
-        return ""
-    text, result, index = raw[match.end():], [], 0
-    escapes = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
-    while index < len(text):
+_JSON_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+_JSON_WHITESPACE = " \t\n\r"
+
+
+def _decode_json_string(text: str, index: int) -> tuple[str, int, bool]:
+    """Decode a JSON string starting right after its opening quote."""
+    result: list[str] = []
+    length = len(text)
+    while index < length:
         value = text[index]
         if value == '"':
-            break
+            return "".join(result), index + 1, True
         if value != "\\":
             result.append(value)
             index += 1
             continue
-        if index + 1 >= len(text):
+        if index + 1 >= length:
             break
         escaped = text[index + 1]
-        if escaped in escapes:
-            result.append(escapes[escaped])
+        if escaped in _JSON_ESCAPES:
+            result.append(_JSON_ESCAPES[escaped])
             index += 2
         elif escaped == "u":
-            if index + 6 > len(text):
+            if index + 6 > length:
                 break
             try:
                 point = int(text[index + 2:index + 6], 16)
@@ -50,7 +48,7 @@ def visible_markdown(raw: str) -> str:
                 break
             index += 6
             if 0xD800 <= point <= 0xDBFF:
-                if index + 6 > len(text) or text[index:index+2] != "\\u":
+                if index + 6 > length or text[index:index + 2] != "\\u":
                     break
                 try:
                     low = int(text[index + 2:index + 6], 16)
@@ -63,7 +61,78 @@ def visible_markdown(raw: str) -> str:
             result.append(chr(point) if not 0xDC00 <= point <= 0xDFFF else "\ufffd")
         else:
             break
-    return "".join(result)
+    return "".join(result), index, False
+
+
+def _skip_json_string(text: str, index: int) -> int:
+    """Advance past a JSON string literal starting after its opening quote."""
+    length = len(text)
+    while index < length:
+        value = text[index]
+        if value == "\\":
+            if index + 1 >= length:
+                return length
+            index += 2
+        elif value == '"':
+            return index + 1
+        else:
+            index += 1
+    return length
+
+
+def visible_markdown(raw: str) -> str:
+    """Decode only actually received characters of a top-level JSON content_markdown value."""
+    stripped = raw.lstrip()
+    if not stripped:
+        return ""
+    if not stripped.startswith("{"):
+        return raw
+
+    length = len(raw)
+    index = length - len(stripped)
+    depth = 0
+    expect_key = False
+
+    while index < length:
+        value = raw[index]
+        if value == '"':
+            if depth == 1 and expect_key:
+                key, next_index, closed = _decode_json_string(raw, index + 1)
+                if not closed:
+                    return ""
+                expect_key = False
+                index = next_index
+                if key == "content_markdown":
+                    while index < length and raw[index] in _JSON_WHITESPACE:
+                        index += 1
+                    if index < length and raw[index] == ":":
+                        index += 1
+                        while index < length and raw[index] in _JSON_WHITESPACE:
+                            index += 1
+                        if index < length and raw[index] == '"':
+                            decoded, _, _ = _decode_json_string(raw, index + 1)
+                            return decoded
+                        if index >= length:
+                            return ""
+                continue
+            index = _skip_json_string(raw, index + 1)
+            continue
+
+        if value in "{[":
+            depth += 1
+            expect_key = depth == 1 and value == "{"
+        elif value in "}]":
+            depth -= 1
+            if depth <= 0:
+                return ""
+            expect_key = False
+        elif value == "," and depth == 1:
+            expect_key = True
+        elif value == ":" and depth == 1:
+            expect_key = False
+        index += 1
+
+    return ""
 
 
 class ToolGateway:
