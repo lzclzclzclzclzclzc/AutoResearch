@@ -14,6 +14,10 @@ from pathlib import Path
 
 import psutil
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 from backend.adapters.model_errors import classify_model_failure
 from backend.adapters.runtime_diagnostics import diagnostic_message, exception_diagnostics
 from backend.adapters.token_limits import SEARCH_OUTPUT_TOKENS, output_tokens, truncated_output_error
@@ -51,20 +55,18 @@ def contain_windows_runtime():
     """
     if os.name != "nt":
         return None
-    import ctypes
-    from ctypes import wintypes
-    from backend.runtime.processes import EXTENDED_LIMIT, kernel
-    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel.AssignProcessToJobObject.restype = wintypes.BOOL
-    job = kernel.CreateJobObjectW(None, None)
-    limits = EXTENDED_LIMIT()
-    limits.BasicLimitInformation.LimitFlags = 0x2000
-    if not job or not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
-        raise RuntimeError("Cannot create runtime containment Job")
-    if not kernel.AssignProcessToJobObject(job, ctypes.c_void_p(-1)):
-        kernel.CloseHandle(job)
-        raise RuntimeError("Cannot contain runtime owner in Windows Job")
-    return job  # OS closes it on owner death. Never inherited by descendants.
+    from backend.runtime.win_job import create_job
+
+    try:
+        job = create_job(kill_on_close=True, non_inheritable=True)
+    except OSError as error:
+        raise RuntimeError("Cannot create runtime containment Job") from error
+    try:
+        job.assign_current_process()
+    except OSError as error:
+        job.close()
+        raise RuntimeError("Cannot contain runtime owner in Windows Job") from error
+    return job.detach()  # OS closes it on owner death. Never inherited by descendants.
 
 
 def main():

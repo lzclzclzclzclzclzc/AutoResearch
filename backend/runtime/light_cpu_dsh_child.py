@@ -11,7 +11,6 @@ RLIMIT_AS is not an aggregate process-tree memory quota; DSH owns tree cleanup.
 """
 from __future__ import annotations
 
-import ctypes
 import json
 import math
 import os
@@ -22,9 +21,11 @@ import traceback
 from pathlib import Path
 
 # DSH starts this file with the calculation workspace as its current directory.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
-from backend.runtime import processes
+from backend.runtime import processes, win_job
 
 
 _job_handle = None
@@ -44,35 +45,22 @@ def apply_limits(cpu_cores: int, memory_bytes: int) -> None:
             os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
         return
 
-    kernel, w = processes.kernel, processes.w
-    kernel.GetCurrentProcess.argtypes = []
-    kernel.GetCurrentProcess.restype = w.HANDLE
-    kernel.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
-    kernel.AssignProcessToJobObject.restype = w.BOOL
-    kernel.SetHandleInformation.argtypes = [w.HANDLE, w.DWORD, w.DWORD]
-    kernel.SetHandleInformation.restype = w.BOOL
-    check = processes._check
-    job = check(kernel.CreateJobObjectW(None, None), "light CPU Job creation")
+    job = win_job.create_job(
+        kill_on_close=True,
+        job_memory_bytes=memory_bytes,
+        cpu_rate_percent=win_job.cpu_rate_percent_for_cores(cpu_cores),
+        non_inheritable=True,
+    )
     try:
-        check(kernel.SetHandleInformation(job, 1, 0), "non-inheritable light CPU Job handle")
-        limits = processes.EXTENDED_LIMIT()
-        limits.BasicLimitInformation.LimitFlags = 0x2000 | 0x200
-        limits.JobMemoryLimit = memory_bytes
-        check(kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)),
-            "light CPU aggregate memory limit")
-        rate = processes.CPU_RATE(1 | 4, max(1, min(10000, int(10000 / (os.cpu_count() or 1)))))
-        check(kernel.SetInformationJobObject(job, 15, ctypes.byref(rate), ctypes.sizeof(rate)),
-            "light CPU hard CPU limit")
         # Only trusted bootstrap code has executed. DSH already contains us in
         # its owning Job; assignment here creates the stricter nested quota Job.
-        check(kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess()),
-            "light CPU nested Job assignment")
+        job.assign_current_process()
     except BaseException:
-        kernel.CloseHandle(job)
+        job.close()
         raise
     # Closing this while we are alive would kill this process as well. Do not
     # register an atexit close or make the handle available to descendants.
-    _job_handle = job
+    _job_handle = job.detach()
 
 
 def _redirect_logging(workspace: Path) -> None:

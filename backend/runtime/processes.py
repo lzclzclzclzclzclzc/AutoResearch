@@ -78,10 +78,21 @@ def sanitized_environment(overrides: dict | None = None, gpu_uuids: list[str] | 
 
 
 if os.name == "nt":
-    from ctypes import wintypes as w
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    SIZE_T = ctypes.c_size_t
-    ULONG_PTR = ctypes.c_size_t
+    from backend.runtime import win_job
+    from backend.runtime.win_job import (
+        IO_COUNTERS,
+        JOBOBJECT_ASSOCIATE_COMPLETION_PORT as COMPLETION_PORT_ASSOCIATION,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION as BASIC_ACCOUNTING,
+        JOBOBJECT_BASIC_LIMIT_INFORMATION as BASIC_LIMIT,
+        JOBOBJECT_CPU_RATE_CONTROL_INFORMATION as CPU_RATE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION as EXTENDED_LIMIT,
+        SECURITY_ATTRIBUTES,
+        SIZE_T,
+        ULONG_PTR,
+        _check,
+        kernel,
+        w,
+    )
 
     class STARTUPINFO(ctypes.Structure):
         _fields_ = [("cb", w.DWORD), ("lpReserved", w.LPWSTR), ("lpDesktop", w.LPWSTR),
@@ -97,39 +108,6 @@ if os.name == "nt":
     class PROCESS_INFORMATION(ctypes.Structure):
         _fields_ = [("hProcess", w.HANDLE), ("hThread", w.HANDLE), ("dwProcessId", w.DWORD), ("dwThreadId", w.DWORD)]
 
-    class SECURITY_ATTRIBUTES(ctypes.Structure):
-        _fields_ = [("nLength", w.DWORD), ("lpSecurityDescriptor", w.LPVOID), ("bInheritHandle", w.BOOL)]
-
-    class BASIC_LIMIT(ctypes.Structure):
-        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", w.DWORD), ("MinimumWorkingSetSize", SIZE_T), ("MaximumWorkingSetSize", SIZE_T),
-            ("ActiveProcessLimit", w.DWORD), ("Affinity", ULONG_PTR), ("PriorityClass", w.DWORD), ("SchedulingClass", w.DWORD)]
-
-    class IO_COUNTERS(ctypes.Structure):
-        _fields_ = [(name, ctypes.c_uint64) for name in ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
-
-    class EXTENDED_LIMIT(ctypes.Structure):
-        _fields_ = [("BasicLimitInformation", BASIC_LIMIT), ("IoInfo", IO_COUNTERS),
-            ("ProcessMemoryLimit", SIZE_T), ("JobMemoryLimit", SIZE_T),
-            ("PeakProcessMemoryUsed", SIZE_T), ("PeakJobMemoryUsed", SIZE_T)]
-
-    class CPU_RATE(ctypes.Structure):
-        _fields_ = [("ControlFlags", w.DWORD), ("CpuRate", w.DWORD)]
-
-    class COMPLETION_PORT_ASSOCIATION(ctypes.Structure):
-        _fields_ = [("CompletionKey", w.LPVOID), ("CompletionPort", w.HANDLE)]
-
-    class BASIC_ACCOUNTING(ctypes.Structure):
-        _fields_ = [(name, ctypes.c_int64) for name in ("TotalUserTime", "TotalKernelTime", "PeriodUserTime", "PeriodKernelTime")] + [
-            (name, w.DWORD) for name in ("PageFaults", "TotalProcesses", "ActiveProcesses", "TerminatedProcesses")]
-
-    kernel.CreateJobObjectW.argtypes = [ctypes.POINTER(SECURITY_ATTRIBUTES), w.LPCWSTR]
-    kernel.CreateJobObjectW.restype = w.HANDLE
-    kernel.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD]
-    kernel.SetInformationJobObject.restype = w.BOOL
-    kernel.QueryInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD)]
-    kernel.QueryInformationJobObject.restype = w.BOOL
     kernel.InitializeProcThreadAttributeList.argtypes = [w.LPVOID, w.DWORD, w.DWORD, ctypes.POINTER(SIZE_T)]
     kernel.InitializeProcThreadAttributeList.restype = w.BOOL
     kernel.UpdateProcThreadAttribute.argtypes = [w.LPVOID, w.DWORD, SIZE_T, w.LPVOID, SIZE_T, w.LPVOID, w.LPVOID]
@@ -140,25 +118,12 @@ if os.name == "nt":
     kernel.CreateProcessW.restype = w.BOOL
     kernel.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.POINTER(SECURITY_ATTRIBUTES), w.DWORD, w.DWORD, w.HANDLE]
     kernel.CreateFileW.restype = w.HANDLE
-    kernel.CloseHandle.argtypes = [w.HANDLE]
-    kernel.CloseHandle.restype = w.BOOL
     kernel.ResumeThread.argtypes = [w.HANDLE]
     kernel.ResumeThread.restype = w.DWORD
-    kernel.TerminateJobObject.argtypes = [w.HANDLE, w.UINT]
-    kernel.TerminateJobObject.restype = w.BOOL
     kernel.GetExitCodeProcess.argtypes = [w.HANDLE, ctypes.POINTER(w.DWORD)]
     kernel.GetExitCodeProcess.restype = w.BOOL
     kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
     kernel.WaitForSingleObject.restype = w.DWORD
-    kernel.CreateIoCompletionPort.argtypes = [w.HANDLE, w.HANDLE, ULONG_PTR, w.DWORD]
-    kernel.CreateIoCompletionPort.restype = w.HANDLE
-    kernel.GetQueuedCompletionStatus.argtypes = [w.HANDLE, ctypes.POINTER(w.DWORD), ctypes.POINTER(ULONG_PTR), ctypes.POINTER(w.LPVOID), w.DWORD]
-    kernel.GetQueuedCompletionStatus.restype = w.BOOL
-
-    def _check(result: Any, operation: str) -> Any:
-        if not result:
-            raise OSError(ctypes.get_last_error(), f"Windows process containment failed: {operation}")
-        return result
 
 
 class ManagedProcess:
@@ -174,6 +139,7 @@ class ManagedProcess:
             raise ValueError("Command must be a nonempty argument list")
         self.job = self.handle = self.thread = None
         self.completion_port = None
+        self._win_job = None
         self._memory_limit_events = []
         self._memory_bytes = memory_bytes
         self.proc = None
@@ -247,22 +213,18 @@ class ManagedProcess:
             raise RuntimeError("Could not establish stable process identity")
 
     def _windows_prepare(self, command, cwd, log_path, env, cpu_cores, memory_bytes):
-        self.job = _check(kernel.CreateJobObjectW(None, None), "CreateJobObjectW")
         self._attributes = None
         self._inheritable = []
+        self._win_job = win_job.create_job(
+            kill_on_close=True,
+            job_memory_bytes=int(memory_bytes) if memory_bytes else None,
+            cpu_rate_percent=win_job.cpu_rate_percent_for_cores(cpu_cores) if cpu_cores else None,
+            attach_iocp=True,
+            non_inheritable=True,
+        )
+        self.job = self._win_job.handle
+        self.completion_port = self._win_job.completion_port
         try:
-            limits = EXTENDED_LIMIT()
-            limits.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE; no breakaway.
-            if memory_bytes:
-                limits.BasicLimitInformation.LimitFlags |= 0x200  # JOB_MEMORY
-                limits.JobMemoryLimit = int(memory_bytes)
-            _check(kernel.SetInformationJobObject(self.job, 9, ctypes.byref(limits), ctypes.sizeof(limits)), "Job limits")
-            self.completion_port = _check(kernel.CreateIoCompletionPort(ctypes.c_void_p(-1), None, 0, 1), "Job completion port")
-            association = COMPLETION_PORT_ASSOCIATION(ctypes.c_void_p(1), self.completion_port)
-            _check(kernel.SetInformationJobObject(self.job, 7, ctypes.byref(association), ctypes.sizeof(association)), "Job completion association")
-            if cpu_cores:
-                rate = CPU_RATE(1 | 4, max(1, min(10000, int(cpu_cores / (os.cpu_count() or 1) * 10000))))
-                _check(kernel.SetInformationJobObject(self.job, 15, ctypes.byref(rate), ctypes.sizeof(rate)), "CPU rate")
             sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), None, True)
             for path, access, disposition in (("NUL", 0x80000000, 3), (log_path, 0x40000000, 2)):
                 handle = kernel.CreateFileW(path, access, 1 | 2, ctypes.byref(sa), disposition, 0x80, None)
@@ -289,12 +251,11 @@ class ManagedProcess:
             self._env_block = ctypes.create_unicode_buffer("\x00".join(f"{k}={v}" for k, v in sorted(env.items(), key=lambda item: item[0].upper())) + "\x00\x00")
         except Exception:
             self._cleanup_prepared_handles()
-            if self.job:
-                kernel.CloseHandle(self.job)
-                self.job = None
-            if self.completion_port:
-                kernel.CloseHandle(self.completion_port)
-                self.completion_port = None
+            if self._win_job is not None:
+                self._win_job.close()
+                self._win_job = None
+            self.job = None
+            self.completion_port = None
             raise
 
     def _cleanup_prepared_handles(self):
@@ -363,19 +324,20 @@ class ManagedProcess:
         with self._handle_lock:
             if os.name != "nt" or not self.job or self.closed:
                 return {}
-            limits = EXTENDED_LIMIT()
-            _check(kernel.QueryInformationJobObject(self.job, 9, ctypes.byref(limits), ctypes.sizeof(limits), None), "Query Job memory")
+            limits = win_job.query_extended_limits(self.job)
             # A process can catch allocation failures in a tight loop. Bound
             # work under the handle lock so termination can always acquire it.
-            for _ in range(1024):
-                if not self.completion_port:
-                    break
-                message, key, process_id = w.DWORD(), ULONG_PTR(), w.LPVOID()
-                if not kernel.GetQueuedCompletionStatus(self.completion_port, ctypes.byref(message), ctypes.byref(key), ctypes.byref(process_id), 0):
-                    break
-                if message.value in {9, 10} and len(self._memory_limit_events) < 32:  # PROCESS_MEMORY_LIMIT / JOB_MEMORY_LIMIT
-                    self._memory_limit_events.append({"source": "windows_job_memory_limit", "message": int(message.value),
-                        "pid": int(process_id.value or 0), "observed_at": time.time()})
+            for event in win_job.drain_completion_port(self.completion_port, max_events=1024):
+                if event["message"] in {
+                    win_job.JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT,
+                    win_job.JOB_OBJECT_MSG_JOB_MEMORY_LIMIT,
+                } and len(self._memory_limit_events) < 32:
+                    self._memory_limit_events.append({
+                        "source": "windows_job_memory_limit",
+                        "message": event["message"],
+                        "pid": event["pid"],
+                        "observed_at": event["observed_at"],
+                    })
             return {"approved_memory_bytes": int(limits.JobMemoryLimit or self._memory_bytes or 0),
                 "peak_job_memory_bytes": int(limits.PeakJobMemoryUsed), "memory_limit_events": list(self._memory_limit_events)}
 
@@ -383,9 +345,7 @@ class ManagedProcess:
         if os.name == "nt":
             if not self.job:
                 return False
-            accounting = BASIC_ACCOUNTING()
-            _check(kernel.QueryInformationJobObject(self.job, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None), "Query Job accounting")
-            return accounting.ActiveProcesses > 0
+            return win_job.query_active_processes(self.job) > 0
         if self.pid <= 0:
             return False
         try:
@@ -403,7 +363,7 @@ class ManagedProcess:
     def _terminate(self) -> bool:
         if os.name == "nt":
             if self.job:
-                kernel.TerminateJobObject(self.job, 1)
+                win_job.terminate_job(self.job, 1, check=False)
             if self.handle:
                 kernel.WaitForSingleObject(self.handle, 2000)
             try:
@@ -436,7 +396,15 @@ class ManagedProcess:
             self.closed = True
             if os.name == "nt":
                 self._cleanup_prepared_handles()
-                for handle in (getattr(self, "job", None), getattr(self, "thread", None), getattr(self, "handle", None), getattr(self, "completion_port", None)):
+                win_job_obj = getattr(self, "_win_job", None)
+                if win_job_obj is not None:
+                    win_job_obj.close()
+                    self._win_job = None
+                else:
+                    for handle in (getattr(self, "job", None), getattr(self, "completion_port", None)):
+                        if handle:
+                            kernel.CloseHandle(handle)
+                for handle in (getattr(self, "thread", None), getattr(self, "handle", None)):
                     if handle:
                         kernel.CloseHandle(handle)
                 self.job = self.thread = self.handle = None
