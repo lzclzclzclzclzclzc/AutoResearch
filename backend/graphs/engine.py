@@ -28,6 +28,17 @@ from packages.prompts.roles import VERSION, role_prompt, discussion_prompt
 
 
 IMPLEMENTATION_MONITOR_INTERVAL_SECONDS = 60
+MAX_INVALID_OUTPUT_RETRIES = 6
+MAX_TRUNCATED_RETRIES_AT_MAX = 2
+MAX_TRUNCATED_OUTPUT_RETRIES = 6
+MAX_MODEL_RESPONSE_INVALID_RETRIES = 6
+REPAIR_BACKOFF_BASE_SECONDS = 0.1
+REPAIR_BACKOFF_CAP_SECONDS = 2.0
+
+
+def _repair_backoff(attempt: int) -> float:
+    """Short bounded exponential backoff for in-turn repair and truncation retries."""
+    return min(REPAIR_BACKOFF_BASE_SECONDS * (2 ** max(0, attempt - 1)), REPAIR_BACKOFF_CAP_SECONDS)
 
 
 def god_prompt_context(sections):
@@ -384,6 +395,60 @@ class ResearchEngine:
                 raise ValueError("Repaired initial Boss assignment must cover every research line")
         return result
 
+    async def _sleep_guarded(self, research_id, delay_seconds):
+        """Sleep in short slices so stop/pause/deadline control gates interrupt promptly."""
+        if delay_seconds <= 0:
+            await self.guard(research_id)
+            return
+        until = asyncio.get_running_loop().time() + delay_seconds
+        while asyncio.get_running_loop().time() < until:
+            await self.guard(research_id)
+            await asyncio.sleep(min(0.4, max(0, until - asyncio.get_running_loop().time())))
+
+    async def _prepare_retry_wait(self, research_id, agent_id, line_id, role, context, code,
+                                  attempt, max_retries, turn_id, error_text, delay_seconds,
+                                  *, emit_fields=None, exhausted_fields=None, exhausted_message=None,
+                                  provider_error_code=None, diagnostics=None):
+        """Enforce turn scope, retry bounds, event emission, and guarded backoff."""
+        await self.guard(research_id)
+        self._assert_turn_scope(research_id, line_id, role, context)
+        if attempt > max_retries:
+            self.store.emit(research_id, "agent.retry_exhausted", {
+                "code": code, "attempts": attempt, "max_retries": max_retries,
+                "turn_id": turn_id, "error": error_text[:500], **(exhausted_fields or {}),
+            }, agent_id=agent_id)
+            raise RuntimeBlocked(
+                code,
+                exhausted_message or f"回合重试次数已达上限 ({max_retries}, code={code}): {error_text[:500]}",
+                provider_error_code=provider_error_code,
+                diagnostics=diagnostics,
+            )
+        self.store.emit(research_id, "agent.retry_wait", {
+            "delay_seconds": delay_seconds, "code": code, "attempt": attempt, **(emit_fields or {}),
+        }, agent_id=agent_id)
+        await self._sleep_guarded(research_id, delay_seconds)
+
+    async def _retry_invalid_output(self, research_id, agent_id, line_id, role, context,
+                                    invalid_output_retries, correction_number, generation_turn,
+                                    base_prompt, turn_id, error_text, cause):
+        """Bound, wait with guarded backoff, and format the next JSON repair prompt."""
+        signature = error_text[:500]
+        try:
+            await self._prepare_retry_wait(
+                research_id, agent_id, line_id, role, context, "invalid_output",
+                invalid_output_retries, MAX_INVALID_OUTPUT_RETRIES, turn_id, signature,
+                _repair_backoff(invalid_output_retries),
+                exhausted_message=f"输出校验连续失败，已达到最大重试次数 ({MAX_INVALID_OUTPUT_RETRIES}): {signature}",
+            )
+        except RuntimeBlocked as blocked:
+            if blocked.code == "invalid_output":
+                raise blocked from cause
+            raise
+        correction_number += 1
+        next_turn_id = generation_turn + ":repair" + (f"-{correction_number}" if correction_number > 1 else "")
+        next_prompt = base_prompt + "\n上次输出校验失败，请更正并完整返回 JSON：" + error_text
+        return next_prompt, correction_number, next_turn_id
+
     async def _turn(self, research_id, agent_id, role, task_id, turn_id, schema, context,
                    conversation_id=None, line_id=None, message_kind="discussion", recipients=None, edge_id=None,
                    publish_message=True, reply_to=None, output_validator=None):
@@ -427,6 +492,10 @@ class ResearchEngine:
         generation_turn = turn_id
         base_prompt = prompt
         correction_number = 0
+        invalid_output_retries = 0
+        truncated_retries = 0
+        truncated_at_max_retries = 0
+        response_invalid_retries = 0
         if context.get("generation_budget"):
             from backend.runtime.generation_budget import GenerationBudget
             generation_budget = GenerationBudget(self.store, research_id, context["generation_budget"])
@@ -444,6 +513,7 @@ class ResearchEngine:
                     raise RuntimeBlocked("monitor_run_finished", "实验已退出，停止当前日志窗口的生成纠错")
                 self._assert_turn_scope(research_id, line_id, role, context)
             generation_attempt = None
+            result = None
             response_retry_id = digest([research_id, agent_id, task_id, turn_id, project["control_generation"]])
             response_retry = self.store.get("model_response_retry", response_retry_id) or {}
             try:
@@ -487,33 +557,69 @@ class ResearchEngine:
                 if generation_budget and generation_attempt and not unstarted_service_failure and error.code != "execution_unknown":
                     generation_budget.record(generation_attempt, "rejected", error=str(error), error_code=error.code)
                 if error.code == "invalid_output":
-                    prompt = base_prompt + "\n上次输出校验失败，请更正并完整返回 JSON：" + str(error)
-                    correction_number += 1
-                    turn_id = generation_turn + ":repair" + (f"-{correction_number}" if correction_number > 1 else "")
+                    invalid_output_retries += 1
+                    prompt, correction_number, turn_id = await self._retry_invalid_output(
+                        research_id, agent_id, line_id, role, context,
+                        invalid_output_retries, correction_number, generation_turn,
+                        base_prompt, turn_id, str(error), error,
+                    )
                     continue
                 if error.code == "model_response_invalid":
                     await self.guard(research_id)
+                    self._assert_turn_scope(research_id, line_id, role, context)
                     failures = response_retry.get("failures", 0) + 1
+                    response_invalid_retries += 1
                     self.store.put("model_response_retry", response_retry_id, {"failures": failures,
                         "agent_id": agent_id, "task_id": task_id, "turn_id": turn_id,
                         "provider_error_code": error.provider_error_code}, research_id)
                     # Adapter admission requires exit proof before a replacement.
                     # Keep the logical turn so completed tools and session history can be reused.
-                    delay = 2 ** min(failures - 1, 2)
-                    self.store.emit(research_id, "agent.retry_wait", {"delay_seconds": delay,
-                        "code": error.code, "provider_error_code": error.provider_error_code,
-                        "attempt": failures}, agent_id=agent_id)
+                    retry_delay = 2 ** min(failures - 1, 2)
+                    effective_attempt = max(failures, response_invalid_retries)
+                    try:
+                        await self._prepare_retry_wait(
+                            research_id, agent_id, line_id, role, context, error.code,
+                            effective_attempt, MAX_MODEL_RESPONSE_INVALID_RETRIES, turn_id,
+                            str(error), retry_delay,
+                            emit_fields={"provider_error_code": error.provider_error_code, "attempt": failures},
+                            exhausted_fields={"provider_error_code": error.provider_error_code,
+                                "persisted_failures": failures, "in_turn_attempts": response_invalid_retries},
+                            exhausted_message=f"模型响应协议连续异常，已达到最大重试次数 ({MAX_MODEL_RESPONSE_INVALID_RETRIES}): {error}",
+                            provider_error_code=error.provider_error_code,
+                            diagnostics=error.diagnostics,
+                        )
+                    except RuntimeBlocked as blocked:
+                        if blocked.code == error.code:
+                            raise blocked from error
+                        raise
                     prompt = base_prompt + "\n上次响应的结束协议异常，未被接受。沿用已保存的工具结果，不重复已完成的操作，重新返回完整 JSON。"
-                    until = asyncio.get_running_loop().time() + delay
-                    while asyncio.get_running_loop().time() < until:
-                        await self.guard(research_id)
-                        await asyncio.sleep(min(0.4, max(0, until - asyncio.get_running_loop().time())))
                     continue
                 if error.code == "model_output_truncated":
                     await self.guard(research_id)
-                    token_limit = min(MAX_OUTPUT_TOKENS, token_limit * 2)
-                    self.store.emit(research_id, "agent.retry_wait", {"code": error.code, "max_output_tokens": token_limit,
-                        "message": "输出被截断，正在重新请求完整结果"}, agent_id=agent_id)
+                    self._assert_turn_scope(research_id, line_id, role, context)
+                    truncated_retries += 1
+                    if token_limit >= MAX_OUTPUT_TOKENS:
+                        truncated_at_max_retries += 1
+                    at_max_exceeded = truncated_at_max_retries > MAX_TRUNCATED_RETRIES_AT_MAX
+                    effective_attempt = truncated_at_max_retries if at_max_exceeded else truncated_retries
+                    effective_cap = MAX_TRUNCATED_RETRIES_AT_MAX if at_max_exceeded else MAX_TRUNCATED_OUTPUT_RETRIES
+                    if not at_max_exceeded and truncated_retries <= MAX_TRUNCATED_OUTPUT_RETRIES:
+                        token_limit = min(MAX_OUTPUT_TOKENS, token_limit * 2)
+                    try:
+                        await self._prepare_retry_wait(
+                            research_id, agent_id, line_id, role, context, error.code,
+                            effective_attempt, effective_cap, turn_id,
+                            str(error), _repair_backoff(truncated_retries),
+                            emit_fields={"max_output_tokens": token_limit, "attempt": truncated_retries,
+                                "message": "输出被截断，正在重新请求完整结果"},
+                            exhausted_fields={"max_output_tokens": token_limit, "attempts": truncated_retries,
+                                "max_retries_at_limit": MAX_TRUNCATED_RETRIES_AT_MAX},
+                            exhausted_message=f"模型输出在上限 {token_limit} token 下仍被截断，已达到最大重试次数: {error}",
+                        )
+                    except RuntimeBlocked as blocked:
+                        if blocked.code == error.code:
+                            raise blocked from error
+                        raise
                     prompt = base_prompt + f"\n上次输出被截断。本次最多 {token_limit} token，请精简表述并完整返回 JSON。沿用已保存的工具结果，不重复已完成的操作。"
                     correction_number += 1
                     turn_id = generation_turn + f":more-output:{token_limit}:{correction_number}"
@@ -523,19 +629,18 @@ class ResearchEngine:
                 await self.guard(research_id)
                 self.store.emit(research_id, "agent.retry_wait", {"delay_seconds": delay, "code": error.code}, agent_id=agent_id)
                 # Short slices allow human stop to interrupt retry backoff promptly.
-                until = asyncio.get_running_loop().time() + delay
-                while asyncio.get_running_loop().time() < until:
-                    await self.guard(research_id)
-                    await asyncio.sleep(min(0.4, max(0, until - asyncio.get_running_loop().time())))
+                await self._sleep_guarded(research_id, delay)
                 delay = min(delay * 2, 30)
             except (ValueError, json.JSONDecodeError) as error:
                 signature = str(error)[:500]
                 if generation_budget and generation_attempt:
-                    generation_budget.record(generation_attempt, "rejected", error=signature,
-                        output=result if "result" in locals() else None)
-                prompt = base_prompt + "\n上次输出校验失败，请更正并完整返回 JSON：" + signature
-                correction_number += 1
-                turn_id = generation_turn + ":repair" + (f"-{correction_number}" if correction_number > 1 else "")
+                    generation_budget.record(generation_attempt, "rejected", error=signature, output=result)
+                invalid_output_retries += 1
+                prompt, correction_number, turn_id = await self._retry_invalid_output(
+                    research_id, agent_id, line_id, role, context,
+                    invalid_output_retries, correction_number, generation_turn,
+                    base_prompt, turn_id, signature, error,
+                )
         return await self.accept_turn_output(research_id, agent_id, role, task_id, turn_id, schema, result, context,
             conversation_id=conversation_id, line_id=line_id, message_kind=message_kind, recipients=recipients,
             edge_id=edge_id, publish_message=publish_message, reply_to=reply_to, output_validator=output_validator)
