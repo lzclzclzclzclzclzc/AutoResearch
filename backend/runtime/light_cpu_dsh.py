@@ -48,6 +48,8 @@ class DshLightCpuProtocol:
     def __init__(self, service):
         self.service = service
         self.workers = {}
+        self._reserving: dict[str, threading.Event] = {}
+        self._restored: set[str] = set()
 
     @staticmethod
     def fingerprint(payload):
@@ -65,7 +67,7 @@ class DshLightCpuProtocol:
         except ControlUnavailable:
             return False
 
-    def operation(self, payload):
+    def operation(self, payload, *, process_owner='dsh'):
         service = self.service
         operation = payload.get('operation')
         if operation not in OPERATIONS:
@@ -76,11 +78,36 @@ class DshLightCpuProtocol:
         if not isinstance(token, str) or not token or len(token) > 256:
             raise ValueError('Light CPU requires a launch token')
         fingerprint = self.fingerprint(payload)
+        reserving = None
+        while True:
+            with service.lock:
+                event = self._reserving.get(execution_id)
+                if event is None:
+                    if service.closed.is_set():
+                        raise ControlUnavailable('Runner is closing; retry with its current owner')
+                    job = service.jobs.get(execution_id)
+                    if job is not None:
+                        break
+                    if operation not in {'prepare', 'cancel'}:
+                        raise ValueError('Unknown lightweight execution')
+                    reserving = threading.Event()
+                    self._reserving[execution_id] = reserving
+                    break
+            event.wait()
+
+        if reserving is not None:
+            try:
+                job = self._reserve(payload, fingerprint, cancelled=operation == 'cancel', process_owner=process_owner)
+            finally:
+                with service.lock:
+                    self._reserving.pop(execution_id, None)
+                    reserving.set()
+
         with service.lock:
             if service.closed.is_set():
                 raise ControlUnavailable('Runner is closing; retry with its current owner')
-            job = service.jobs.get(execution_id)
-            if job:
+            job = service.jobs[execution_id]
+            if reserving is None:
                 if job.get('execution_backend') != 'dsh':
                     raise ValueError('Execution belongs to a different backend')
                 if job['content_hash'] != fingerprint:
@@ -88,10 +115,6 @@ class DshLightCpuProtocol:
                 for key in ('research_id', 'agent_id', 'role', 'parent_execution_id', 'control_generation'):
                     if job.get(key) != payload.get(key):
                         raise PermissionError('Execution identity binding mismatch')
-            elif operation not in {'prepare', 'cancel'}:
-                raise ValueError('Unknown lightweight execution')
-            else:
-                job = self._reserve(payload, fingerprint, cancelled=operation == 'cancel')
             if operation == 'cancel':
                 self._cancel(job, 'tool_cancelled')
             elif operation == 'complete':
@@ -108,7 +131,7 @@ class DshLightCpuProtocol:
             self._schedule(job)
             return self._response(job, token, operation == 'claim')
 
-    def _reserve(self, payload, fingerprint, cancelled=False):
+    def _reserve(self, payload, fingerprint, cancelled=False, process_owner='dsh'):
         from backend.persistence.store import Store
         from .light_cpu import LIGHT_CPU_MEMORY_BYTES, ROLES, validate_numeric_code
         service = self.service
@@ -126,6 +149,10 @@ class DshLightCpuProtocol:
         validate_numeric_code(code)
         if (payload.get('parent_pid') is not None or payload.get('parent_create_time') is not None) and not payload.get('parent_execution_id'):
             raise ValueError('父进程监督身份必须绑定父执行 ID')
+        if not cancelled and (service.closed.is_set() or rid in service.stopped
+                or payload.get('parent_execution_id') in service.cancelled_parents
+                or not service.admission_check(rid) or not service._parent_alive(payload)):
+            raise ControlUnavailable('研究停止、到期或控制服务不可用')
         store = Store(service.data_dir)
         agent_record = store.get('agent', f'{rid}:{agent}')
         if not agent_record or agent_record.get('role') not in (role, f'{role}_member'):
@@ -135,8 +162,9 @@ class DshLightCpuProtocol:
         job = {key: payload.get(key) for key in ('research_id', 'agent_id', 'role', 'line_id',
             'execution_id', 'parent_execution_id', 'parent_pid', 'parent_create_time')}
         directory = service.directory / hashlib.sha256(job['execution_id'].encode()).hexdigest()[:24]
-        job.update(content_hash=fingerprint, execution_backend='dsh', state='preparing',
-            light_cpu=True, cpu_cores=1, memory_bytes=LIGHT_CPU_MEMORY_BYTES, gpu_uuids=[],
+        initial_state = 'starting' if process_owner == 'runner' and not cancelled else 'preparing'
+        job.update(content_hash=fingerprint, execution_backend='dsh', process_owner=process_owner,
+            state=initial_state, light_cpu=True, cpu_cores=1, memory_bytes=LIGHT_CPU_MEMORY_BYTES, gpu_uuids=[],
             control_generation=payload.get('control_generation', 1), control_epoch=control['control_epoch'],
             deadline_at=timestamp(project['deadline_at']), runner_instance_id=service.instance_id,
             runner_generation=service.generation, started_at=iso_now(), pid=None,
@@ -146,16 +174,27 @@ class DshLightCpuProtocol:
             result_path=str(directory / 'result.json'))
         if not cancelled and not self._allowed(job):
             raise ControlUnavailable('研究停止、到期或控制服务不可用')
-        # No in-memory admission is visible until the shared transaction commits.
-        if cancelled:
-            job.update(state='cancelled', stop_requested=True, stop_reason='tool_cancelled_before_admission',
-                process_tree_exited=True, ended_at=iso_now())
-            saved = service.resources.record_light_cancellation(job)
-        else:
-            saved = service.resources.reserve_light(job)
-        if saved.get('execution_backend') != 'dsh':
-            raise ValueError('Execution belongs to a different backend')
-        service.jobs[job['execution_id']] = saved
+        # Keep in-flight admission observable without holding service.lock across SQLite I/O;
+        # revert immediately if reservation does not commit.
+        if not cancelled:
+            with service.lock:
+                service.jobs[job['execution_id']] = job
+        try:
+            if cancelled:
+                job.update(state='cancelled', stop_requested=True, stop_reason='tool_cancelled_before_admission',
+                    process_tree_exited=True, ended_at=iso_now())
+                saved = service.resources.record_light_cancellation(job)
+            else:
+                saved = service.resources.reserve_light(job)
+            if saved.get('execution_backend') != 'dsh':
+                raise ValueError('Execution belongs to a different backend')
+        except BaseException:
+            if not cancelled:
+                with service.lock:
+                    service.jobs.pop(job['execution_id'], None)
+            raise
+        with service.lock:
+            service.jobs[job['execution_id']] = saved
         return saved
 
     def _start_worker(self, job, action):
@@ -169,12 +208,14 @@ class DshLightCpuProtocol:
             finally:
                 with service.lock:
                     self.workers.pop(eid, None)
+                    if action is self._prepare and job['state'] == 'finalizing' and not service.closed.is_set():
+                        self._schedule(job)
         worker = threading.Thread(target=run, name=f'light-dsh-{eid[-24:]}', daemon=True)
         self.workers[eid] = worker
         worker.start()
 
     def _schedule(self, job):
-        if job['state'] == 'preparing':
+        if job['state'] in {'preparing', 'starting'} and not job.get('process_creation_started'):
             self._start_worker(job, self._prepare)
         elif job['state'] == 'finalizing' or (job['state'] in TERMINAL and job.get('reconciliation_pending')):
             self._start_worker(job, self._publish)
@@ -230,14 +271,21 @@ class DshLightCpuProtocol:
                     pass
 
     def _write_spec(self, job):
+        from .processes import process_identity
         directory = Path(job['workspace_dir'])
-        _write_json(directory / 'dsh-context.json', {key: job.get(key) for key in (
+        spec = {key: job.get(key) for key in (
             'execution_id', 'launch_token', 'deadline_at', 'parent_pid', 'parent_create_time', 'memory_bytes', 'cpu_cores')}
-            | {'inputs_path': str(directory / 'inputs.json'), 'result_path': job['result_path'],
-                'identity_path': str(directory / 'bootstrap.receipt.json'),
-                'gate_path': str(directory / 'launch-gate.json'), 'cancel_path': str(directory / 'cancel.json'),
-                'claim_path': str(directory / 'bootstrap.claim'),
-                'workspace_dir': str(directory), 'log_path': job['log_path']})
+        if (job.get('process_owner') == 'runner'
+                and spec.get('parent_pid') is None and spec.get('parent_create_time') is None):
+            pid = os.getpid()
+            spec['parent_pid'] = pid
+            spec['parent_create_time'] = process_identity(pid)
+        _write_json(directory / 'dsh-context.json', spec | {
+            'inputs_path': str(directory / 'inputs.json'), 'result_path': job['result_path'],
+            'identity_path': str(directory / 'bootstrap.receipt.json'),
+            'gate_path': str(directory / 'launch-gate.json'), 'cancel_path': str(directory / 'cancel.json'),
+            'claim_path': str(directory / 'bootstrap.claim'),
+            'workspace_dir': str(directory), 'log_path': job['log_path']})
 
     def _response(self, job, token, include_spawn=False):
         ready = job['state'] in TERMINAL and not job.get('reconciliation_pending')
@@ -260,7 +308,7 @@ class DshLightCpuProtocol:
         return response
 
     def _cancel(self, job, reason):
-        if job['state'] in TERMINAL or job['state'] == 'finalizing':
+        if job['state'] in TERMINAL or job['state'] in {'finalizing', 'reconciling'} or job.get('stop_requested'):
             return
         cancelled = {**job, 'stop_requested': True, 'stop_reason': reason, 'terminal_state': 'cancelled'}
         if not job.get('launch_token'):
@@ -333,7 +381,8 @@ class DshLightCpuProtocol:
                 _write_json(gate, {'launch_token': job['launch_token']})
         # Only the actual contained SDK owner's exit can fence a late DSH
         # spawn. The unrelated Runner lock is deliberately absent here.
-        if (os.name == 'nt' and job.get('launch_token') and _identity_exited(job.get('parent_pid'), job.get('parent_create_time'))
+        if (os.name == 'nt' and job.get('process_owner', 'dsh') != 'runner' and job.get('launch_token')
+                and _identity_exited(job.get('parent_pid'), job.get('parent_create_time'))
                 and (not job.get('pid') or _identity_exited(job['pid'], job.get('process_create_time')))):
             finalizing = {**job, 'state': 'finalizing', 'terminal_state': job.get('terminal_state', 'interrupted'),
                 'process_tree_exited': True, 'reconciliation_pending': True, 'ended_at': iso_now(),
@@ -347,7 +396,7 @@ class DshLightCpuProtocol:
         try:
             final = copy.deepcopy(job)
             final['state'] = final.get('terminal_state', final['state'])
-            if final['state'] == 'completed':
+            if final['state'] == 'completed' and final.get('result_path'):
                 path = Path(final['result_path'])
                 if path.exists():
                     try:
@@ -359,10 +408,13 @@ class DshLightCpuProtocol:
                 preview = path.with_suffix('.txt')
                 if preview.exists():
                     final['result_text'] = preview.read_text(encoding='utf-8')
-            service._artifacts(Store(service.data_dir), final)
+            if final['state'] != 'completed' or final.get('workspace_dir'):
+                service._artifacts(Store(service.data_dir), final)
             # Persist all artifacts before releasing capacity or acknowledging
             # completion. Observers see finalizing until this entire commit ends.
             service.resources.update_light(final, terminal_proof=True)
+            with service.lock:
+                job.update(final)
             service.control.complete_execution(final['execution_id'])
             final['reconciliation_pending'] = False
             service.resources.update_light(final, terminal_proof=True)
@@ -372,11 +424,88 @@ class DshLightCpuProtocol:
             # Keep the immutable completion receipt for retries across restarts.
             pass
 
+    @staticmethod
+    def _is_runner_owned(job) -> bool:
+        return job.get('execution_backend') != 'dsh' or job.get('process_owner') == 'runner'
+
+    def _runner_exit_proven(self, job) -> tuple[bool, str | None]:
+        from . import light_cpu
+        if job.get('process_tree_exited'):
+            return True, job.get('recovery_proof_reason')
+        if job.get('pid'):
+            # Missing creation identity or an OS inspection failure is unknown,
+            # not proof that a process (and its descendants) has exited.
+            if light_cpu.terminate_identity(job['pid'], job.get('process_create_time')):
+                return True, 'verified_process_exit'
+            return False, None
+        if job['execution_id'] not in self._restored or not self.service.owns_runner_lock:
+            return False, None
+        # The exclusive Runner lock excludes late creates by the old owner.
+        # ManagedProcess installs STARTUPINFOEX JOB_LIST before CreateProcess;
+        # on Windows its private KILL_ON_JOB_CLOSE handle covers a crash
+        # between CreateProcess and persisting the PID.
+        if job.get('process_creation_started') is False:
+            return True, 'previous_runner_exited_before_creation'
+        if os.name == 'nt':
+            return True, 'previous_runner_exited_and_job_closed'
+        return False, None
+
+    def _reconcile_runner_job(self, job) -> None:
+        job['reconciliation_pending'] = True
+        try:
+            if job['state'] not in TERMINAL:
+                job.update(state='reconciling', terminal_state=job.get('terminal_state') or 'interrupted')
+                proven, reason = self._runner_exit_proven(job)
+                if not proven:
+                    self.service.resources.update_light(job)
+                    return
+                job.update(process_tree_exited=True, ended_at=job.get('ended_at') or iso_now())
+                if reason:
+                    job['recovery_proof_reason'] = reason
+            self._publish(job)
+        except Exception:
+            job['reconciliation_pending'] = True
+
+    def reconcile_on_startup(self) -> None:
+        service = self.service
+        for job in service.resources.light_jobs():
+            eid = job['execution_id']
+            service.jobs[eid] = job
+            if job['state'] in TERMINAL:
+                # Rows missing reconciliation_pending (including older rows) may
+                # precede a lost Control completion ACK.
+                if job.get('reconciliation_pending') is not False:
+                    job['reconciliation_pending'] = True
+                    self._publish(job)
+                continue
+            if self._is_runner_owned(job):
+                self._restored.add(eid)
+                job['reconciliation_pending'] = True
+                job.update(state='reconciling', terminal_state='interrupted')
+                self._reconcile_runner_job(job)
+                continue
+            try:
+                self._inspect(job)
+                self._schedule(job)
+            except Exception:
+                continue
+
     def maintain(self):
         service = self.service
         with service.lock:
-            for job in service.jobs.values():
-                if job.get('execution_backend') != 'dsh':
+            if service.closed.is_set():
+                return
+            jobs = list(service.jobs.values())
+        for job in jobs:
+            eid = job['execution_id']
+            if eid in service._active or eid in self._reserving:
+                continue
+            if eid in self._restored or job.get('execution_backend') != 'dsh':
+                if job.get('reconciliation_pending'):
+                    self._reconcile_runner_job(job)
+                continue
+            with service.lock:
+                if service.closed.is_set() or eid in service._active or eid in self._reserving:
                     continue
                 try:
                     self._inspect(job)
@@ -386,14 +515,19 @@ class DshLightCpuProtocol:
                     continue
 
     def cancel_matching(self, predicate, reason):
+        cancelled = []
         with self.service.lock:
             # An old Runner may receive a late stop callback after handing its
             # lock to a replacement. Its stale snapshots cannot prove exit.
             if self.service.closed.is_set():
-                return
+                return cancelled
             for job in self.service.jobs.values():
+                if job['execution_id'] in self._reserving:
+                    continue
                 if job.get('execution_backend') == 'dsh' and predicate(job):
                     self._cancel(job, reason)
+                    cancelled.append(job['execution_id'])
+        return cancelled
 
     def close(self):
         # Runner must retain its exclusive owner lock until local workspace and
@@ -402,3 +536,6 @@ class DshLightCpuProtocol:
             workers = list(self.workers.values())
         for worker in workers:
             worker.join()
+
+
+LightCpuDshService = DshLightCpuProtocol
