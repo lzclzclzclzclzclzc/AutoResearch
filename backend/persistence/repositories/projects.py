@@ -383,6 +383,10 @@ class ProjectRepositoryMixin:
         with self.connect(True) as c:
             existing = c.execute("SELECT 1 FROM stop_sync WHERE research_id=? AND stop_id=?", (research_id, stop_id)).fetchone()
             p = self._project(c, research_id)
+            if p["status"] in {"completed", "quarantined"}:
+                return False
+            if p["status"] == "terminated":
+                return bool(existing)
             if not existing:
                 c.execute("INSERT INTO stop_sync VALUES(?,?)", (research_id, stop_id))
                 p = self._update_project(

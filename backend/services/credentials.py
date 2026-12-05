@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import re
 from ctypes import wintypes
 from pathlib import Path
 
 from backend.persistence import Store, StoreError, new_id, now
+from backend.persistence.store import TERMINAL
 
 
 _QUOTED_CREDENTIAL_RE = re.compile(
@@ -133,18 +135,35 @@ class CredentialService:
         return os.environ.get("DEEPSEEK_API_KEY") if provider_id == "deepseek-default" else None
 
     def delete(self, provider_id):
-        p = self.store.get("provider", provider_id)
-        if not p:
-            raise StoreError("provider_not_found", "模型配置不存在", 404)
-        ref = p.get("credential_ref")
-        if ref and re.fullmatch(r"credential-[a-f0-9]{32}", ref):
-            (self.root / f"{ref}.dpapi").unlink(missing_ok=True)
-        result = self.store.patch("provider", provider_id, credential_ref=None, configured=False,
-            credential_mask=None, credential_disabled=True, credential_version=p.get("credential_version", 0)+1, test_status="credential_deleted")
-        for project in self.store.projects():
-            if project["provider_config_id"] == provider_id and project["status"] not in {"terminated", "completed", "terminating"}:
-                self.store.update_project(project["id"], status="blocked", blocked_reason="credential_missing")
-                self.store.emit(project["id"], "research.blocked", {"reason": "credential_missing"})
+        with self.store.connect(True) as c:
+            p = self.store._get(c, "provider", provider_id)
+            if not p:
+                raise StoreError("provider_not_found", "模型配置不存在", 404)
+            ref = p.get("credential_ref")
+            result = self.store._put(
+                c,
+                "provider",
+                provider_id,
+                {
+                    **p,
+                    "credential_ref": None,
+                    "configured": False,
+                    "credential_mask": None,
+                    "credential_disabled": True,
+                    "credential_version": p.get("credential_version", 0) + 1,
+                    "test_status": "credential_deleted",
+                },
+                p.get("research_id"),
+            )
+            rows = c.execute(
+                "SELECT data FROM research_projects WHERE json_extract(data,'$.deleted_at') IS NULL ORDER BY rowid DESC"
+            ).fetchall()
+            for row in rows:
+                project = json.loads(row[0])
+                if project.get("provider_config_id") == provider_id and project["status"] not in TERMINAL:
+                    self.store._update_project(c, project["id"], status="blocked", blocked_reason="credential_missing")
+                    self.store._emit(c, project["id"], "research.blocked", {"reason": "credential_missing"})
+        self.discard(ref)
         return self.public(result)
 
     def public(self, provider):

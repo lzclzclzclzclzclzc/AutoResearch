@@ -173,6 +173,7 @@ class ControlSupervisor:
         self._seq = 0
         self.projects: dict[str, dict] = {}
         self.receipts: dict[str, dict] = {}
+        self._confirmation_inflight: dict[str, dict[str, Any]] = {}
         self.executions: dict[str, dict] = {}
         self.endpoints: dict[str, str] = {}
         self.journal = journal or DurableJournal(data_dir)
@@ -188,7 +189,8 @@ class ControlSupervisor:
                     "previous_control_epoch": record.get("control_epoch"), "control_epoch": self.epoch}
             elif record["kind"] == "stop":
                 self.projects[rid] = {**self.projects.get(rid, {}), **record, "enabled": False,
-                    "stopped": True, "stop_journal_persisted": True, "db_synced": False,
+                    "stopped": True, "completed": False, "completion_persisted": False,
+                    "stop_journal_persisted": True, "db_synced": False,
                     "previous_control_epoch": record.get("control_epoch"), "control_epoch": self.epoch}
             elif record["kind"] == "confirmation":
                 self.receipts[record["operation_id"]] = {**record, "persisted": True}
@@ -199,7 +201,7 @@ class ControlSupervisor:
                 self.executions[record["execution_id"]] = record
         # A new control epoch can never revive an old project, even without a stop record.
         for rid, project in list(self.projects.items()):
-            if project.get("completed"):
+            if project.get("completed") and project.get("completion_persisted"):
                 continue
             if not project.get("stop_id"):
                 project["stopped"] = False
@@ -252,37 +254,91 @@ class ControlSupervisor:
 
     def confirm_operation(self, research_id: str, operation_id: str, content_hash: str,
                           control_generation: int = 1, **_: Any) -> dict:
+        inflight: dict[str, Any] | None = None
+        created = False
         with self._lock:
             old = self.receipts.get(operation_id)
             if old:
                 if old["research_id"] != research_id or old["content_hash"] != content_hash:
                     raise ValueError("Operation identity cannot be reused with different content")
-                return copy.deepcopy(old)
-            if not self._allows_locked(research_id, control_generation):
-                raise ControlUnavailable("Project is stopped, expired or has an obsolete generation")
-            receipt = {"kind": "confirmation", "record_id": f"confirm-{operation_id}",
-                "research_id": research_id, "operation_id": operation_id, "content_hash": content_hash,
-                "control_generation": control_generation, "control_epoch": self.epoch,
-                "control_seq": self._next(), "confirmed_at": iso_now(), "persisted": False}
-            self.receipts[operation_id] = receipt
-        # stop can acquire the lock and broadcast while this writer is blocked.
-        future = self.journal.append(receipt)
-        def persisted(done: concurrent.futures.Future) -> None:
+                if old.get("persisted"):
+                    return copy.deepcopy(old)
+                inflight = self._confirmation_inflight.get(operation_id)
+                if inflight is None:
+                    self.receipts.pop(operation_id, None)
+                    old = None
+                else:
+                    receipt = old
+            if not old:
+                if not self._allows_locked(research_id, control_generation):
+                    raise ControlUnavailable("Project is stopped, expired or has an obsolete generation")
+                receipt = {"kind": "confirmation", "record_id": f"confirm-{operation_id}",
+                    "research_id": research_id, "operation_id": operation_id, "content_hash": content_hash,
+                    "control_generation": control_generation, "control_epoch": self.epoch,
+                    "control_seq": self._next(), "confirmed_at": iso_now(), "persisted": False}
+                inflight = {"receipt": receipt, "future": None, "ready": threading.Event()}
+                self.receipts[operation_id] = receipt
+                self._confirmation_inflight[operation_id] = inflight
+                created = True
+        if created:
+            # stop can acquire the lock and broadcast while this writer is blocked.
             try:
-                done.result()
-            except Exception:
-                return
-            # The HTTP caller may already have timed out. Persistence belongs to
-            # the writer acknowledgement, so historical recovery can still find it.
+                future = self.journal.append(receipt)
+            except Exception as exc:
+                with self._lock:
+                    if self.receipts.get(operation_id) is receipt and not receipt.get("persisted"):
+                        self.receipts.pop(operation_id, None)
+                    if self._confirmation_inflight.get(operation_id) is inflight:
+                        self._confirmation_inflight.pop(operation_id, None)
+                inflight["ready"].set()
+                raise ControlUnavailable("Confirmation was not durably recorded") from exc
             with self._lock:
-                receipt["persisted"] = True
-        future.add_done_callback(persisted)
+                inflight["future"] = future
+            inflight["ready"].set()
+
+            def persisted(done: concurrent.futures.Future) -> None:
+                try:
+                    done.result()
+                except Exception:
+                    with self._lock:
+                        if self.receipts.get(operation_id) is receipt and not receipt.get("persisted"):
+                            self.receipts.pop(operation_id, None)
+                        if self._confirmation_inflight.get(operation_id) is inflight:
+                            self._confirmation_inflight.pop(operation_id, None)
+                    return
+                # The HTTP caller may already have timed out. Persistence belongs to
+                # the writer acknowledgement, so historical recovery can still find it.
+                with self._lock:
+                    receipt["persisted"] = True
+                    if self._confirmation_inflight.get(operation_id) is inflight:
+                        self._confirmation_inflight.pop(operation_id, None)
+
+            future.add_done_callback(persisted)
+        else:
+            if not inflight["ready"].wait(timeout=5):
+                raise ControlUnavailable("Confirmation was not durably recorded")
+            with self._lock:
+                future = inflight["future"]
+                if future is None:
+                    if self.receipts.get(operation_id) is receipt and not receipt.get("persisted"):
+                        self.receipts.pop(operation_id, None)
+                    if self._confirmation_inflight.get(operation_id) is inflight:
+                        self._confirmation_inflight.pop(operation_id, None)
+                    raise ControlUnavailable("Confirmation was not durably recorded")
         try:
             future.result(timeout=5)
         except Exception as exc:
+            if not isinstance(exc, TimeoutError) or (future.done() and future.exception() is not None):
+                with self._lock:
+                    if self.receipts.get(operation_id) is receipt and not receipt.get("persisted"):
+                        self.receipts.pop(operation_id, None)
+                    if self._confirmation_inflight.get(operation_id) is inflight:
+                        self._confirmation_inflight.pop(operation_id, None)
             raise ControlUnavailable("Confirmation was not durably recorded") from exc
         with self._lock:
             receipt["persisted"] = True
+            if self._confirmation_inflight.get(operation_id) is inflight:
+                self._confirmation_inflight.pop(operation_id, None)
             return copy.deepcopy(receipt)
 
     def register_process(self, research_id: str, execution_id: str, pid: int | None = None,
@@ -345,16 +401,19 @@ class ControlSupervisor:
         with self._lock:
             project = self.projects.setdefault(research_id, {"research_id": research_id,
                 "control_generation": 1, "deadline_at": 0})
-            if project.get("completed"):
+            if project.get("completed") and project.get("completion_persisted"):
                 return self.status(research_id)
             if project.get("stop_id"):
                 result = self.status(research_id)
                 repeat = True
             else:
                 repeat = False
+                project.pop("completed_at", None)
+                project.pop("completion_seq", None)
                 project.update({"kind": "stop", "record_id": f"stop-{stop_id or uuid.uuid4().hex}",
                     "stop_id": stop_id or uuid.uuid4().hex, "reason": reason, "stop_reason": reason,
-                    "stopped": True, "enabled": False, "stop_requested_at": iso_now(), "control_epoch": self.epoch,
+                    "stopped": True, "enabled": False, "completed": False, "completion_persisted": False,
+                    "stop_requested_at": iso_now(), "control_epoch": self.epoch,
                     "stop_seq": self._next(), "stop_journal_persisted": False, "db_synced": False})
                 project["control_generation"] = int(project.get("control_generation", 1)) + 1
                 record = copy.deepcopy(project)
@@ -396,8 +455,25 @@ class ControlSupervisor:
         try:
             self.journal.append(record).result(timeout=5)
         except Exception as error:
+            with self._lock:
+                if (
+                    not project.get("stopped")
+                    and not project.get("completion_persisted")
+                    and project.get("completion_seq") == record["control_seq"]
+                ):
+                    project["completed"] = False
+                    project["completion_persisted"] = False
+                    project["enabled"] = True
+                    project.pop("completed_at", None)
+                    project.pop("completion_seq", None)
             raise ControlUnavailable("Project completion was not durable") from error
         with self._lock:
+            if project.get("stopped"):
+                return self.status(research_id)
+            project["enabled"] = False
+            project["completed"] = True
+            project["completed_at"] = record["completed_at"]
+            project["completion_seq"] = record["control_seq"]
             project["completion_persisted"] = True
         return self.status(research_id)
 
@@ -439,7 +515,7 @@ class ControlSupervisor:
                 if e["research_id"] == research_id and e.get("state") != "finished"]
             result.update({"control_epoch": self.epoch, "allowed": self._allows_locked(research_id),
                 "unfinished": pending, "execution_stopped": result.get("stopped", False) and not pending,
-                "state": "completed" if result.get("completed") else
+                "state": "completed" if (result.get("completed") and result.get("completion_persisted")) else
                 "terminated" if result.get("stopped") and not pending and result.get("db_synced") and result.get("resources_reconciled") else
                 "terminating" if result.get("stopped") and pending else
                 "stopped_pending_sync" if result.get("stopped") else "running", "db_synced": result.get("db_synced", False)})
@@ -462,17 +538,21 @@ class ControlSupervisor:
         while not self._shutdown.wait(0.1):
             with self._lock:
                 expired = [rid for rid, p in self.projects.items()
-                    if not p.get("stopped") and not p.get("completed") and p.get("deadline_at", 0) <= time.time()]
+                    if not p.get("stopped")
+                    and not (p.get("completed") and p.get("completion_persisted"))
+                    and p.get("deadline_at", 0) <= time.time()]
             for rid in expired:
                 self.terminate(rid, "time_limit_reached")
 
     def close(self) -> None:
         self._shutdown.set()
         with self._lock:
-            ids = list(self.projects)
+            ids = [
+                rid for rid, p in self.projects.items()
+                if not (p.get("completed") and p.get("completion_persisted"))
+            ]
         for rid in ids:
-            if not self.projects[rid].get("completed"):
-                self.terminate(rid, "control_shutdown")
+            self.terminate(rid, "control_shutdown")
         self.journal.close()
 
 
