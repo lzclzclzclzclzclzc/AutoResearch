@@ -5,6 +5,8 @@ import json
 import hashlib
 from datetime import datetime
 
+from backend.graphs.legacy_v1 import has_legacy_v1_arbitrations
+
 REQUEST_FIELDS = (
     "id", "arbitration_id", "schema_version", "policy_version", "research_id", "source_task_id",
     "scope_kind", "scope_id", "origin_node", "origin_checkpoint", "reason_code", "failure_fingerprint",
@@ -112,8 +114,13 @@ def project_request(request, events, at_seq=None):
 
 
 def request_list(store, research_id, at_seq=None):
+    if not has_legacy_v1_arbitrations(store, research_id):
+        return []
+    requests = store.list("arbitration_request", research_id)
+    if not requests:
+        return []
     events = arbitration_events(store, research_id, at_seq)
-    views = [view for request in store.list("arbitration_request", research_id)
+    views = [view for request in requests
              if (view := project_request(request, events, at_seq)) is not None]
     for view in views:
         if view.get("decided_event_seq") and view.get("decision_id"):

@@ -15,6 +15,7 @@ from pathlib import Path
 
 from backend.adapters.dsh import ResearchStopped, RuntimeBlocked, kill_tree
 from backend.persistence.store import Store, now
+from backend.graphs.legacy_v1 import has_legacy_v1_activity
 from backend.graphs.tasks import current_task, TaskSuspended
 from backend.runtime.recovery import retryable_failure, recover_infrastructure_tasks, execution_exit_proven, execution_process_exited
 
@@ -281,7 +282,7 @@ async def run_worker(data_dir, control_url, runner_url):
     # A previous SDK owner cannot survive unnoticed. Its children also have an
     # owner-death watchdog; unknown process identities keep execution blocked.
     await retry_startup(lambda: reconcile_worker_executions(store), stop)
-    await retry_startup(lambda: recover_arbitration_leases(store, control), stop)
+    await retry_startup(lambda: recover_arbitration_leases(store, control) if has_legacy_v1_activity(store) else None, stop)
     await retry_startup(lambda: sync_runner_states(store, runner), stop)
     await retry_startup(lambda: recover_running_tasks(store, control), stop)
 
@@ -289,14 +290,20 @@ async def run_worker(data_dir, control_url, runner_url):
         engine = ResearchEngine(store, control, runner, credentials, saver)
         from backend.runtime.watchdog import WatchdogService
         watchdog = WatchdogService(engine)
+        async def execute_decomposition_part(task):
+            return await engine.decompositions.execute_part(task)
+
+        async def execute_recovery_role(task):
+            return await engine.decompositions.execute_evidence(task)
+
         graphs = {"supervisor": ResearchSupervisorGraph(engine.supervisor, saver),
                   "boss": BossDecisionGraph(engine.boss, saver), "paper": PaperGraph(engine.paper, saver),
                   "communication": CommunicationGraph(engine.communication, saver),
-                  "decomposition_part": DecompositionPartGraph(engine.decompositions.execute_part, saver),
-                  "recovery_role": RecoveryRoleGraph(engine.decompositions.execute_evidence, saver)}
-        await retry_startup(lambda: migrate_arbitrable_tasks(engine, graphs), stop)
+                  "decomposition_part": DecompositionPartGraph(execute_decomposition_part, saver),
+                  "recovery_role": RecoveryRoleGraph(execute_recovery_role, saver)}
+        await retry_startup(lambda: migrate_arbitrable_tasks(engine, graphs) if has_legacy_v1_activity(store, include_failed_tasks=True) else None, stop)
         await retry_startup(lambda: recover_infrastructure_tasks(store, control), stop)
-        await retry_startup(lambda: engine.dependencies.recover_legacy(), stop)
+        await retry_startup(lambda: engine.dependencies.recover_legacy() if has_legacy_v1_activity(store, include_failed_tasks=True) else None, stop)
         capacity = max(1, int(os.environ.get("AUTORESEARCH_WORKER_CONCURRENCY", "32")))
         deferred_retries = {}
         async def execute_once(task):
@@ -336,17 +343,22 @@ async def run_worker(data_dir, control_url, runner_url):
                     # Leave the running row recoverable if the retry write also
                     # encounters contention. The scheduler drains this after exit.
                     return
-                from backend.graphs.arbitration import ArbitrationRequired
-                if isinstance(error, ArbitrationRequired) and error.recovery.get("resume_point"):
-                    try:
-                        if await engine.recover_required_task(task, error):
+                if (
+                    isinstance(getattr(error, "recovery", None), dict)
+                    and error.recovery.get("resume_point")
+                    and ("backend.graphs.arbitration" in sys.modules or has_legacy_v1_activity(store, research_id))
+                ):
+                    from backend.graphs.arbitration import ArbitrationRequired
+                    if isinstance(error, ArbitrationRequired):
+                        try:
+                            if await engine.recover_required_task(task, error):
+                                return
+                        except TaskSuspended as suspended:
+                            store.patch("task", task["id"], status="waiting_recovery", owner=None,
+                                resume_token=suspended.resume_token, graph_thread_id=suspended.graph_thread_id)
                             return
-                    except TaskSuspended as suspended:
-                        store.patch("task", task["id"], status="waiting_recovery", owner=None,
-                            resume_token=suspended.resume_token, graph_thread_id=suspended.graph_thread_id)
-                        return
-                    except Exception as recovery_error:
-                        error = recovery_error
+                        except Exception as recovery_error:
+                            error = recovery_error
                 failure = retryable_failure(error, infrastructure_retries=task.get("infrastructure_retries", 0))
                 if failure:
                     deferred_retries[task["id"]] = (task, failure)
@@ -413,13 +425,16 @@ async def run_worker(data_dir, control_url, runner_url):
                             deferred_retries.pop(task_id, None)
                             continue
                         if await execution_exit_proven(store, control, task):
-                            await recover_arbitration_leases(store, control, source_task_id=task_id)
+                            if has_legacy_v1_activity(store, task["research_id"]):
+                                await recover_arbitration_leases(store, control, source_task_id=task_id)
                             saved = store.get("task", task_id)
                             delay = min(30, 2 ** min((saved or {}).get("infrastructure_retries", 0), 5))
                             store.retry_task(task_id, *failure, delay_seconds=delay)
                             deferred_retries.pop(task_id, None)
-                    await engine.decompositions.dispatch()
-                    await engine.dependencies.dispatch()
+                    legacy_v1_active = has_legacy_v1_activity(store)
+                    if legacy_v1_active:
+                        await engine.decompositions.dispatch()
+                        await engine.dependencies.dispatch()
                     if time.monotonic() - last_confirmation_recovery >= 5:
                         await asyncio.to_thread(store.recover_confirmed_operations, control)
                         last_confirmation_recovery = time.monotonic()
@@ -439,7 +454,7 @@ async def run_worker(data_dir, control_url, runner_url):
                     for task in store.pending_tasks():
                         if len(active) >= capacity:
                             break
-                        if task["kind"] == "recovery_role":
+                        if task["kind"] == "recovery_role" and (legacy_v1_active or has_legacy_v1_activity(store, task["research_id"])):
                             job = store.get("recovery_evidence", task["payload"]["evidence_job_id"])
                             request = store.get("arbitration_request", job["arbitration_id"]) if job else None
                             if not request or request["status"] != "applied":

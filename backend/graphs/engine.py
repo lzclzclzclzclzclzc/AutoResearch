@@ -17,7 +17,7 @@ from backend.adapters.dsh import DshRuntimeAdapter, ResearchStopped, RuntimeBloc
 from backend.adapters.output_contract import bind_metadata, model_contract
 from backend.adapters.token_limits import MAX_OUTPUT_TOKENS, output_tokens
 from backend.graphs.discussion import GroupDiscussionGraph
-from backend.graphs.issue_requirements import merge_execution_requirements
+from backend.graphs.legacy_v1 import LegacyV1Bridge, has_legacy_v1_activity, revision_roles
 from backend.graphs.tasks import OrganizerGraph, current_task, TaskSuspended, ScopeResolved, recovery_suffix
 from backend.runtime.control import ControlUnavailable
 from backend.runtime.evidence import validate_execution_checks, validate_report_facts
@@ -108,12 +108,7 @@ class ResearchEngine:
         self.store, self.control, self.runner = store, control, runner
         self.live = DshRuntimeAdapter(store, control, credentials, runner=runner)
         self.demo = DemoRuntimeAdapter(store, control)
-        from backend.graphs.arbitration import ArbitrationService
-        from backend.graphs.decomposition import DecompositionService
-        from backend.graphs.dependencies import DependencyService
-        self.arbitration = ArbitrationService(self)
-        self.dependencies = DependencyService(self)
-        self.decompositions = DecompositionService(self)
+        self._legacy_v1 = LegacyV1Bridge(self)
         self.checkpointer = checkpointer
         self.discussions = GroupDiscussionGraph(self, checkpointer)
         self.boss_locks, self.paper_locks = {}, {}
@@ -134,6 +129,49 @@ class ResearchEngine:
         graph.add_conditional_edges("route_result", lambda state: "design" if state["route"] == "exploration_and_critic" else END,
                                     {"design": "design", END: END})
         self.line_graph = graph.compile(checkpointer=checkpointer)
+
+    def _v1(self):
+        bridge = getattr(self, "_legacy_v1", None)
+        if bridge is None:
+            bridge = LegacyV1Bridge(self)
+            self._legacy_v1 = bridge
+        return bridge
+
+    @property
+    def arbitration(self):
+        return self._v1().arbitration
+
+    @arbitration.setter
+    def arbitration(self, value):
+        self._v1().arbitration = value
+
+    @arbitration.deleter
+    def arbitration(self):
+        self._v1().arbitration = None
+
+    @property
+    def dependencies(self):
+        return self._v1().dependencies
+
+    @dependencies.setter
+    def dependencies(self, value):
+        self._v1().dependencies = value
+
+    @dependencies.deleter
+    def dependencies(self):
+        self._v1().dependencies = None
+
+    @property
+    def decompositions(self):
+        return self._v1().decompositions
+
+    @decompositions.setter
+    def decompositions(self, value):
+        self._v1().decompositions = value
+
+    @decompositions.deleter
+    def decompositions(self):
+        self._v1().decompositions = None
 
     async def guard(self, research_id, allow_paused=False):
         p = await asyncio.to_thread(self.store.project, research_id)
@@ -201,14 +239,17 @@ class ResearchEngine:
             original_bound.arguments["context"] = {**original_bound.arguments["context"],
                 "recovery_generation": (current_task.get() or {})["recovery_generation"]}
         original_values = dict(original_bound.arguments)
-        failure_id = "turn-failure-" + digest([research_id, agent_id, original_values["task_id"], original_values["turn_id"],
-            original_values["schema"].model_json_schema(), original_values["context"]])
-        saved_failure = self.store.get("turn_failure", failure_id)
-        if saved_failure is None:
-            from backend.graphs.recovery_schema import saved_turn_failure
-            saved_failure = saved_turn_failure(self.store, research_id, agent_id, original_values["task_id"],
-                original_values["turn_id"], original_values["schema"], original_values["context"],
-                root.get("id") or original_values["task_id"])
+        saved_failure = None
+        failure_id = None
+        if not original_values["context"].get("no_arbitration"):
+            failure_id = "turn-failure-" + digest([research_id, agent_id, original_values["task_id"], original_values["turn_id"],
+                original_values["schema"].model_json_schema(), original_values["context"]])
+            saved_failure = self.store.get("turn_failure", failure_id)
+            if saved_failure is None and has_legacy_v1_activity(self.store, research_id):
+                from backend.graphs.recovery_schema import saved_turn_failure
+                saved_failure = saved_turn_failure(self.store, research_id, agent_id, original_values["task_id"],
+                    original_values["turn_id"], original_values["schema"], original_values["context"],
+                    root.get("id") or original_values["task_id"])
         root = current_task.get() or {}
         marker = root.get("recovery_marker") or {}
         if marker.get("resume_point") == "engine.validate_output":
@@ -599,7 +640,6 @@ class ResearchEngine:
         context = {"arbitration_request": request, "snapshot": sections, "repair_feedback": feedback}
         prompt_context = {"arbitration_request": {k: v for k, v in request.items()
             if k not in {"history", "attempts", "recovered_response"}}, "repair_feedback": feedback, **god_prompt_context(sections)}
-        from backend.graphs.arbitration import revision_roles
         prompt_context["recovery_constraints"] = {
             "target_role": sections.get("role") or sections.get("original_context", {}).get("role"),
             "revision_target_roles": revision_roles(request, sections),
@@ -996,6 +1036,7 @@ class ResearchEngine:
             conversation_id=prefix + ":cross_group", line_id=line_id,
             recipients=[{"type": "group", "id": f"{line_id}/critic"}], edge_id=f"{line_id}/exploration->{line_id}/critic")
         spec_id = prefix + ":spec"
+        from backend.graphs.issue_requirements import merge_execution_requirements
         execution_requirements = merge_execution_requirements([(f"{line_id}/{role}", issue)
             for role, source in (("exploration", exploration), ("critic", critic)) for issue in source.get("issues", [])])
         spec = await self.turn(research_id, self.members(p, "critic", line_id)[0], "critic", prefix, "freeze_spec", ExperimentSpec,

@@ -305,7 +305,7 @@ class MemberDiscussion:
             "不请求原组复议，不代投，不再总结。只能使用已有真实证据，无法创造缺失的实验结果。"))
         snapshot = self.store.get("discussion_finalization_snapshot", final_id)
         if snapshot is None:
-            from backend.graphs.arbitration import clean_context
+            from backend.graphs.legacy_v1 import clean_context
             evidence = [artifact for artifact in self.store.list("artifact", state["research_id"])
                 if state["role"] == "boss" or artifact.get("line_id") in {None, state.get("line_id")}]
             sections = {"context": clean_context(context), "discussion": self._history(state["discussion_id"]),

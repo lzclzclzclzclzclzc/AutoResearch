@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from backend.adapters.dsh import ResearchStopped, RuntimeBlocked
 from backend.adapters.token_limits import MAX_OUTPUT_TOKENS
 from backend.persistence.store import TERMINAL, now
+from backend.graphs.legacy_v1 import clean_context, revision_roles
 from backend.graphs.tasks import ScopeResolved, current_task, recovery_suffix
 from backend.graphs.recovery_schema import historical_schema_candidates, saved_target_schema
 from packages.contracts.research import DecompositionPlan, GodDecision, Role, digest
@@ -25,30 +26,8 @@ class ArbitrationRequired(RuntimeBlocked):
         self.recovery = recovery
 
 
-def clean_context(value):
-    """Exclude capabilities and credentials before freezing model input."""
-    if isinstance(value, dict):
-        return {k: clean_context(v) for k, v in value.items()
-                if not any(s in k.lower() for s in ("api_key", "secret", "capability", "authorization", "credential_ref"))}
-    if isinstance(value, (list, tuple)):
-        return [clean_context(v) for v in value]
-    return value
-
-
 def parse_time(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
-
-
-def revision_roles(request, context):
-    """Only the engine's named critic-to-exploration route can cross a group boundary."""
-    role = context.get("role") or context.get("original_context", {}).get("role")
-    roles = [role] if role else []
-    if (request.get("scope_kind") == "discussion" and request.get("line_id") and role == "critic"
-            and request.get("reason_code") in {"design_deadlock", "decision_blocked"}
-            and context.get("revision_routes", {}).get("exploration") == "revise_exploration"
-            and context.get("task", {}).get("exploration")):
-        roles.append("exploration")
-    return roles
 
 
 class ArbitrationService:
