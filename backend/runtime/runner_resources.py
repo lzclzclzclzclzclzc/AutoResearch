@@ -22,6 +22,42 @@ detect_resources = _default_detect_resources
 
 HELD = ("granted", "starting", "running", "reconciling", "stopping", "releasing")
 TERMINAL = ("completed", "early_stopped", "execution_failed", "cancelled", "interrupted")
+DEFAULT_OS_MEMORY_RESERVE_CAP_BYTES = 4 * 1024**3
+DEFAULT_OS_MEMORY_RESERVE_RATIO = 0.15
+REALISTIC_HOST_RAM_THRESHOLD_BYTES = 1024**3
+
+
+def _detect_resources_patched() -> bool:
+    if detect_resources is not _default_detect_resources:
+        return True
+    runner_mod = sys.modules.get("backend.runtime.runner")
+    if runner_mod is not None:
+        runner_fn = getattr(runner_mod, "detect_resources", None)
+        if runner_fn is not None and runner_fn is not _default_detect_resources:
+            return True
+    return False
+
+
+def compute_os_memory_reserve(capacity: dict) -> int:
+    """Compute host OS stability reserve for memory admission."""
+    memory_total = max(0, int(capacity["memory_total_bytes"]))
+    env_override = os.environ.get("AUTORESEARCH_OS_MEMORY_RESERVE_BYTES")
+    if env_override is not None and env_override.strip() != "":
+        return max(0, int(env_override))
+    if capacity.get("os_reserve_bytes") is not None:
+        return max(0, int(capacity["os_reserve_bytes"]))
+    if memory_total >= REALISTIC_HOST_RAM_THRESHOLD_BYTES:
+        return min(DEFAULT_OS_MEMORY_RESERVE_CAP_BYTES, int(memory_total * DEFAULT_OS_MEMORY_RESERVE_RATIO))
+    return 0
+
+
+def allocatable_memory_cap(capacity: dict, held_memory_bytes: int = 0) -> int:
+    """Compute max allocatable memory: min(total - os_reserve, available + held)."""
+    memory_total = max(0, int(capacity["memory_total_bytes"]))
+    memory_available = max(0, int(capacity.get("memory_available_bytes", memory_total)))
+    held = max(0, int(held_memory_bytes))
+    os_reserve = compute_os_memory_reserve(capacity)
+    return max(0, min(memory_total - os_reserve, memory_available + held))
 
 
 def _resolve_detect_resources(data_dir: Path) -> dict:
@@ -108,6 +144,7 @@ class ResourceService:
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.control = control
+        self._custom_capacity = capacity is not None
         self.capacity = capacity or _resolve_detect_resources(self.path.parent)
         with self.connect() as c:
             c.executescript(
@@ -361,8 +398,38 @@ class ResourceService:
         }
         return allocation, False
 
-    def _higher_priority_waiting(self, c, allocation: dict, held: list[dict], physical: dict, free_gpus: list[dict],
-                                 used_cpu: int, used_memory: int, now: float) -> bool:
+    @staticmethod
+    def allocatable_memory_cap(capacity: dict, held_memory_bytes: int = 0) -> int:
+        return allocatable_memory_cap(capacity, held_memory_bytes)
+
+    def _capacity_snapshot(self, held: list[dict], physical: dict | None = None) -> dict:
+        if not _detect_resources_patched() and self._custom_capacity and "memory_available_bytes" in self.capacity:
+            memory_available = max(0, int(self.capacity["memory_available_bytes"]))
+        else:
+            physical = physical if physical is not None else _resolve_detect_resources(self.path.parent)
+            memory_available = max(
+                0,
+                int(
+                    physical.get(
+                        "memory_available_bytes",
+                        self.capacity.get("memory_available_bytes", self.capacity["memory_total_bytes"]),
+                    )
+                ),
+            )
+        held_memory_bytes = sum(int(item.get("memory_bytes") or 0) for item in held)
+        os_reserve = compute_os_memory_reserve(self.capacity)
+        merged = {
+            **self.capacity,
+            "memory_available_bytes": memory_available,
+            "os_reserve_bytes": os_reserve,
+            "held_memory_bytes": held_memory_bytes,
+        }
+        merged["allocatable_memory_bytes"] = allocatable_memory_cap(merged, held_memory_bytes)
+        return merged
+
+    def _higher_priority_waiting(self, c, allocation: dict, held: list[dict], free_gpus: list[dict],
+                                 used_cpu: int, used_memory: int, memory_available: int,
+                                 allocatable_cap: int, now: float) -> bool:
         waiting = [json.loads(row[0]) for row in c.execute("SELECT data FROM runtime_allocations WHERE state='queued'")]
         score = float(allocation.get("priority", 0)) + (now - allocation["requested_at"]) / 30
         for other in waiting:
@@ -391,8 +458,8 @@ class ResourceService:
             if (
                 other_score > score
                 and used_cpu + other["cpu_cores"] <= self.capacity["cpu_cores"]
-                and used_memory + other["memory_bytes"] <= self.capacity["memory_total_bytes"]
-                and other["memory_bytes"] <= physical["memory_available_bytes"]
+                and used_memory + other["memory_bytes"] <= allocatable_cap
+                and other["memory_bytes"] <= memory_available
                 and len(other_devices) >= other.get("gpu_count", 0)
             ):
                 return True
@@ -425,8 +492,13 @@ class ResourceService:
             if done:
                 return allocation
             held = self._held(c)
+            snapshot = self._capacity_snapshot(held, physical)
+            memory_available = snapshot["memory_available_bytes"]
+            held_memory_bytes = snapshot["held_memory_bytes"]
+            os_reserve = snapshot["os_reserve_bytes"]
+            allocatable_cap = snapshot["allocatable_memory_bytes"]
             used_cpu = sum(a["cpu_cores"] for a in held)
-            used_memory = sum(a["memory_bytes"] for a in held)
+            used_memory = held_memory_bytes
             used_gpu = {gpu for a in held for gpu in a.get("gpu_uuids", [])}
             requested_gpus = allocation.get("requested_gpu_uuids", payload.get("gpu_uuids", []))
             allowed_gpus = {g["uuid"] for g in self.capacity.get("gpus", [])}
@@ -449,8 +521,8 @@ class ResourceService:
             ]
             fits = (
                 used_cpu + cores <= self.capacity["cpu_cores"]
-                and used_memory + memory <= self.capacity["memory_total_bytes"]
-                and memory <= physical["memory_available_bytes"]
+                and used_memory + memory <= allocatable_cap
+                and memory <= memory_available
             )
             fits = fits and len(available) >= gpu_count
             config = project.get("config_snapshot", project.get("config", {}))
@@ -459,15 +531,33 @@ class ResourceService:
             maximum = int(config.get("experiment_concurrency", 1)) if isinstance(config, dict) else 1
             fits = fits and sum(not item.get("light_cpu") and item["research_id"] == rid for item in held) < max(maximum, 1)
             # Aging plus explicit priority: a fitting older request may not be bypassed indefinitely.
-            if self._higher_priority_waiting(c, allocation, held, physical, free_gpus, used_cpu, used_memory, now):
+            if self._higher_priority_waiting(
+                c, allocation, held, free_gpus, used_cpu, used_memory, memory_available, allocatable_cap, now
+            ):
                 fits = False
             impossible = (
                 cores > self.capacity["cpu_cores"]
-                or memory > self.capacity["memory_total_bytes"]
+                or memory > allocatable_cap
                 or gpu_count > len(self.capacity.get("gpus", []))
             )
             if impossible:
-                allocation.update(state="unsatisfiable", waiting_reason="申请超过机器总容量，请调整执行资源", capacity=self.capacity)
+                if memory > allocatable_cap:
+                    reason = (
+                        f"申请内存超过当前可分配上限，请调整批次大小或分块策略："
+                        f"requested={memory} bytes, allocatable_memory_bytes={allocatable_cap}, "
+                        f"held_memory_bytes={held_memory_bytes}, memory_available_bytes={memory_available}, "
+                        f"os_reserve_bytes={os_reserve}"
+                    )
+                else:
+                    reason = "申请超过机器总容量，请调整执行资源"
+                allocation.update(
+                    state="unsatisfiable",
+                    waiting_reason=reason,
+                    capacity=snapshot,
+                    allocatable_memory_bytes=allocatable_cap,
+                    held_memory_bytes=held_memory_bytes,
+                )
+                allocation.pop("queue_reason", None)
             elif fits:
                 allocation.update(
                     state="granted",
@@ -476,8 +566,10 @@ class ResourceService:
                     gpu_uuids=[g["uuid"] for g in available[:gpu_count]],
                 )
                 allocation.pop("waiting_reason", None)
+                allocation.pop("queue_reason", None)
             else:
                 allocation["waiting_reason"] = "等待可用资源" if not gpu_count or self.capacity.get("gpus") else "无可用 GPU"
+                allocation["queue_reason"] = "waiting_autoresearch_peers"
             self._put_allocation(c, allocation)
             return allocation
 
@@ -700,4 +792,26 @@ class ResourceService:
 
     def resources(self) -> dict:
         with self.connect() as c:
-            return {"capacity": self.capacity, "allocations": [json.loads(row[0]) for row in c.execute("SELECT data FROM runtime_allocations")]}
+            held = self._held(c)
+            snapshot = self._capacity_snapshot(held)
+            allocatable_cap = snapshot["allocatable_memory_bytes"]
+            held_memory_bytes = snapshot["held_memory_bytes"]
+            os_reserve_bytes = snapshot["os_reserve_bytes"]
+            memory_available = snapshot["memory_available_bytes"]
+            allocations = []
+            for row in c.execute("SELECT data FROM runtime_allocations"):
+                alloc = json.loads(row[0])
+                if alloc.get("state") == "queued":
+                    requested = int(alloc.get("memory_bytes") or 0)
+                    if requested > allocatable_cap or (held_memory_bytes <= 0 and requested > memory_available):
+                        alloc["queue_reason"] = "external_memory_pressure"
+                    else:
+                        alloc.setdefault("queue_reason", "waiting_autoresearch_peers")
+                allocations.append(alloc)
+            return {
+                "capacity": snapshot,
+                "allocatable_memory_bytes": allocatable_cap,
+                "held_memory_bytes": held_memory_bytes,
+                "os_reserve_bytes": os_reserve_bytes,
+                "allocations": allocations,
+            }

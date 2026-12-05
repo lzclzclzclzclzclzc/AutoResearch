@@ -89,6 +89,38 @@ class WatchdogService:
         return all(previous.get(key) is None or current.get(key) == previous[key] for key in
             ('research_id', 'line_id', 'experiment_run_id', 'allocation_id', 'start_operation_id', 'spec_id', 'code_version'))
 
+    @staticmethod
+    def _is_external_memory_starved(allocation, resources):
+        if allocation.get('state') != 'queued':
+            return False
+        if allocation.get('queue_reason') == 'external_memory_pressure':
+            return True
+        capacity = resources.get('capacity') or {}
+        allocatable_cap = capacity.get('allocatable_memory_bytes', resources.get('allocatable_memory_bytes'))
+        held_memory = capacity.get('held_memory_bytes', resources.get('held_memory_bytes'))
+        requested = allocation.get('memory_bytes')
+        if requested is None:
+            return False
+        requested_bytes = int(requested)
+        if allocatable_cap is None and capacity.get('memory_total_bytes') is not None:
+            from backend.runtime.runner_resources import HELD, TERMINAL, allocatable_memory_cap
+            if held_memory is None:
+                held_memory = sum(
+                    int(item.get('memory_bytes') or 0)
+                    for item in resources.get('allocations', [])
+                    if item.get('state') in HELD
+                ) + sum(
+                    int(job.get('memory_bytes') or 0)
+                    for job in resources.get('light_cpu', [])
+                    if job.get('state') not in TERMINAL
+                )
+            allocatable_cap = allocatable_memory_cap(capacity, int(held_memory))
+        if allocatable_cap is not None and requested_bytes > int(allocatable_cap):
+            return True
+        if held_memory is not None and int(held_memory) <= 0:
+            return True
+        return False
+
     def inspect(self, project, line, active_tasks, runner_state, resources):
         rid, lid = project['id'], line['line_id']
         if line.get('finish_requested') or line.get('phase') == 'completed':
@@ -143,8 +175,10 @@ class WatchdogService:
         allocations = [a for a in resources.get('allocations', []) if a.get('research_id') == rid and a.get('line_id') == lid
                        and self._current_scope(a, line)
                        and a.get('state') in {'queued', 'granted', 'starting'}]
-        if allocations:
-            return {'state': 'waiting_resources', 'allocations': [a['allocation_id'] for a in allocations]}
+        waiting_allocations = [a for a in allocations if not self._is_external_memory_starved(a, resources)]
+        starved_allocations = [a for a in allocations if self._is_external_memory_starved(a, resources)]
+        if waiting_allocations:
+            return {'state': 'waiting_resources', 'allocations': [a['allocation_id'] for a in waiting_allocations]}
         for task in tasks:
             if task['status'] == 'retry_wait' and parse_time(task.get('retry_not_before')) and parse_time(task['retry_not_before']) > self.clock():
                 return {'state': 'waiting_retry', 'until': task['retry_not_before']}
@@ -167,12 +201,16 @@ class WatchdogService:
                     return {'state': 'delivering', 'outbox_id': outbox['id']}
         # A pending/running label alone does not establish activity. The Worker
         # gets another scheduling pass before the second independent inspection.
-        return {'state': 'stalled', 'reason': 'no_live_step', 'tasks': [
+        reason = 'external_memory_starvation' if starved_allocations else 'no_live_step'
+        observation = {'state': 'stalled', 'reason': reason, 'tasks': [
             {key: t.get(key) for key in ('id', 'kind', 'status', 'error', 'created_at', 'completed_at', 'retry_not_before')}
             for t in tasks if t['status'] not in {'completed', 'cancelled'}],
             'outboxes': [o['id'] for o in self.store.list('outbox', rid) if o.get('status') == 'pending'
                 and (self.store.get('cycle', o.get('payload', {}).get('cycle_id', '')) or {}).get('line_id') == lid],
             'line_phase': line.get('phase')}
+        if starved_allocations:
+            observation['allocations'] = [a['allocation_id'] for a in starved_allocations]
+        return observation
 
     def _assert_scope(self, connection, event, lease_token=None, *, control_allowed=None):
         rid = event['research_id']

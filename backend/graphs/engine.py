@@ -1558,13 +1558,19 @@ class ResearchEngine:
             raise RuntimeBlocked("runner_unknown", "内存扩容等待前次进程树退出及旧授权释放证明")
         current = int(run["memory_bytes"])
         attempt = int(run.get("experiment_attempt") or state.get("experiment_attempt", 1))
-        cap = int(resources["capacity"]["memory_total_bytes"])
+        capacity = resources.get("capacity") or {}
+        if capacity.get("allocatable_memory_bytes") is not None:
+            cap = int(capacity["allocatable_memory_bytes"])
+        elif resources.get("allocatable_memory_bytes") is not None:
+            cap = int(resources["allocatable_memory_bytes"])
+        else:
+            cap = int(capacity["memory_total_bytes"])
         target = min(current * 2, cap)
         reason = "retry_limit_reached" if attempt >= 3 else "capacity_limit_reached" if target <= current else None
         proposed = {"implementation_id": state["implementation_id"], "spec_id": state["spec_id"],
             "from_run_id": state["run_id"], "attempt": attempt, "approved_memory_bytes": current, "oom_evidence": evidence,
-            "target_attempt": attempt + 1, "target_memory_bytes": target, "stop_reason": reason,
-            "run_route": "package" if reason else "retry_memory"}
+            "target_attempt": attempt + 1, "target_memory_bytes": target, "allocatable_memory_bytes": cap,
+            "stop_reason": reason, "run_route": "package" if reason else "retry_memory"}
         with self.store.connect(True) as c:
             decision = self.store._get(c, "memory_retry", state["run_id"])
             if not decision:
