@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import ast
 import copy
+import json
 import mimetypes
+import sys
 import threading
 import time
 import uuid
@@ -40,9 +42,19 @@ def validate_numeric_code(code: str) -> tuple[ast.Module, dict, dict]:
     return tree, {}, {}
 
 
+def _log_diagnostic(event: str, **fields: Any) -> None:
+    """Emit structured diagnostic JSON to stderr without raising."""
+    try:
+        payload = {"event": event, "timestamp": iso_now(), **fields}
+        sys.stderr.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+    except Exception:
+        pass
+
+
 def _public_job_view(job: dict) -> dict:
     """Return a caller-safe copy of a light CPU ledger record."""
-    return {key: value for key, value in copy.deepcopy(job).items() if key not in {"code", "launch_token"}}
+    excluded = {"code", "launch_token", "_pending_db_sync", "_pending_record_cancellation"}
+    return {key: value for key, value in copy.deepcopy(job).items() if key not in excluded}
 
 
 class LightCpuService:
@@ -62,6 +74,7 @@ class LightCpuService:
         self._active: set[str] = set()
         self._active_counts: dict[str, int] = {}
         self.stopped: set[str] = set()
+        self._stop_dispatched: set[str] = set()
         self.cancelled_parents: set[str] = set()
         self.closed = threading.Event()
         self.lock = threading.RLock()
@@ -262,30 +275,42 @@ class LightCpuService:
                 process.close()
             self.processes.pop(execution_id, None)
 
-            if cancelled and not self.closed.is_set():
-                with self.lock:
-                    already_stopped = bool(job.get("stop_requested"))
-                if not already_stopped:
-                    self._safe_dsh_op(op_base, "cancel")
-            if owns_launch and not self.closed.is_set():
-                complete_extra: dict[str, Any] = {
-                    "exit_code": exit_code,
-                    "process_tree_exited": exited,
-                    "cancelled": cancelled,
-                }
-                if error_msg:
-                    complete_extra["error"] = error_msg
-                self._safe_dsh_op(op_base, "complete", **complete_extra)
+            try:
+                if cancelled and not self.closed.is_set():
+                    with self.lock:
+                        already_stopped = bool(job.get("stop_requested"))
+                    if not already_stopped:
+                        self._safe_dsh_op(op_base, "cancel")
+                if owns_launch and not self.closed.is_set():
+                    complete_extra: dict[str, Any] = {
+                        "exit_code": exit_code,
+                        "process_tree_exited": exited,
+                        "cancelled": cancelled,
+                    }
+                    if error_msg:
+                        complete_extra["error"] = error_msg
+                    deadline = time.monotonic() + 0.5
+                    while True:
+                        try:
+                            self._safe_dsh_op(op_base, "complete", **complete_extra)
+                            break
+                        except ValueError as exc:
+                            if not exited or "exit has not been confirmed" not in str(exc) or time.monotonic() >= deadline:
+                                raise
+                            if self.closed.wait(0.02):
+                                break
 
-            if not self.closed.is_set():
-                self._wait_for_workers(execution_id)
+                if not self.closed.is_set():
+                    self._wait_for_workers(execution_id)
+                    with self.lock:
+                        if job["state"] == "finalizing":
+                            self.dsh._schedule(job)
+                    self._wait_for_workers(execution_id)
+            finally:
                 with self.lock:
-                    if job["state"] == "finalizing":
-                        self.dsh._schedule(job)
-                self._wait_for_workers(execution_id)
+                    self._release_active(execution_id)
 
             with self.lock:
-                self._release_active(execution_id)
                 result = _public_job_view(job)
                 if self.closed.is_set() and result["state"] not in TERMINAL:
                     result["state"] = "cancelled" if cancelled or job.get("stop_requested") else "execution_failed"
@@ -341,16 +366,25 @@ class LightCpuService:
             ]
             expired = {job["research_id"] for job in active if job["deadline_at"] <= time.time()}
         for rid in expired:
-            if rid not in self.stopped:
-                self.stop_project(rid, "time_limit_reached")
+            if rid not in self._stop_dispatched:
+                try:
+                    self.stop_project(rid, "time_limit_reached")
+                except Exception as exc:
+                    _log_diagnostic("light_cpu_expire_stop_error", research_id=rid, error=exc)
         for job in active:
             parent = job.get("parent_execution_id")
             if parent and not self._parent_alive(job) and parent not in self.cancelled_parents:
-                self.cancel_parent(parent)
+                try:
+                    self.cancel_parent(parent)
+                except Exception as exc:
+                    _log_diagnostic("light_cpu_expire_parent_error", parent_execution_id=parent, error=exc)
 
     def _reconcile_pending(self):
         while not self.closed.wait(0.5):
-            self.dsh.maintain()
+            try:
+                self.dsh.maintain()
+            except Exception as exc:
+                _log_diagnostic("light_cpu_reconcile_loop_error", error=exc)
 
     def _terminate_matching(self, predicate) -> list[str]:
         with self.creation_lock:
@@ -362,16 +396,29 @@ class LightCpuService:
     def cancel_parent(self, parent_execution_id: str) -> dict:
         self.cancelled_parents.add(parent_execution_id)
         predicate = lambda job: job.get("parent_execution_id") == parent_execution_id
-        dsh_ids = self.dsh.cancel_matching(predicate, "parent_cancelled")
+        initial_pids = self._terminate_matching(predicate)
+        dsh_ids: list[str] = []
+        try:
+            dsh_ids = self.dsh.cancel_matching(predicate, "parent_cancelled")
+        except Exception as exc:
+            _log_diagnostic("light_cpu_cancel_parent_dsh_error", parent_execution_id=parent_execution_id, error=exc)
         process_ids = self._terminate_matching(predicate)
-        execution_ids = list(dict.fromkeys([*dsh_ids, *process_ids]))
+        execution_ids = list(dict.fromkeys([*dsh_ids, *initial_pids, *process_ids]))
         return {"parent_execution_id": parent_execution_id, "state": "stopping", "execution_ids": execution_ids}
 
     def stop_project(self, research_id: str, reason: str = "user_requested"):
         self.stopped.add(research_id)
         predicate = lambda job: job.get("research_id") == research_id
-        self.dsh.cancel_matching(predicate, reason)
         self._terminate_matching(predicate)
+        dsh_ok = False
+        try:
+            self.dsh.cancel_matching(predicate, reason)
+            dsh_ok = True
+        except Exception as exc:
+            _log_diagnostic("light_cpu_stop_project_dsh_error", research_id=research_id, reason=reason, error=exc)
+        self._terminate_matching(predicate)
+        if dsh_ok:
+            self._stop_dispatched.add(research_id)
 
     def close(self):
         self.closed.set()

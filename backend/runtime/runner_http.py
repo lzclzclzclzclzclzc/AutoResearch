@@ -138,7 +138,7 @@ def create_app(
         return service.light_cpu_operation(payload)
 
     @app.post("/cancel-light-execution")
-    async def cancel_light_execution(payload: dict):
+    def cancel_light_execution(payload: dict):
         return service.light_cpu.cancel_parent(**payload)
 
     @app.post("/start")
@@ -158,7 +158,7 @@ def create_app(
         return service.collect(**payload)
 
     @app.post("/request-stop")
-    async def stop(payload: dict):
+    def stop(payload: dict):
         return service.request_stop(**payload)
 
     @app.post("/stop-receipt")
@@ -166,7 +166,7 @@ def create_app(
         return service.stop_receipt(**payload)
 
     @app.post("/stop-project")
-    async def stop_project(payload: dict):
+    def stop_project(payload: dict):
         return service.stop_project(**payload)
 
     return app

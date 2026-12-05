@@ -22,6 +22,22 @@ from .scientific_json import loads as scientific_loads, numeric_status
 
 TERMINAL = {'completed', 'execution_failed', 'cancelled', 'interrupted'}
 OPERATIONS = {'prepare', 'claim', 'status', 'complete', 'cancel'}
+_INTERNAL_JOB_KEYS = {'code', 'launch_token', '_pending_db_sync', '_pending_record_cancellation'}
+_MEMORY_ONLY_KEYS = {'_pending_db_sync', '_pending_record_cancellation'}
+
+
+def _log_diagnostic(event: str, **fields) -> None:
+    """Emit structured diagnostic JSON to stderr without raising."""
+    try:
+        payload = {'event': event, 'timestamp': iso_now(), **fields}
+        sys.stderr.write(json.dumps(payload, ensure_ascii=False, default=str) + '\n')
+    except Exception:
+        pass
+
+
+def _clean_job_for_db(job: dict) -> dict:
+    """Return a copy of job without memory-only reconciliation flags."""
+    return {key: value for key, value in job.items() if key not in _MEMORY_ONLY_KEYS}
 
 
 def _write_json(path: Path, value: dict) -> None:
@@ -50,6 +66,7 @@ class DshLightCpuProtocol:
         self.workers = {}
         self._reserving: dict[str, threading.Event] = {}
         self._restored: set[str] = set()
+        self._maintain_lock = threading.Lock()
 
     @staticmethod
     def fingerprint(payload):
@@ -183,7 +200,12 @@ class DshLightCpuProtocol:
             if cancelled:
                 job.update(state='cancelled', stop_requested=True, stop_reason='tool_cancelled_before_admission',
                     process_tree_exited=True, ended_at=iso_now())
-                saved = service.resources.record_light_cancellation(job)
+                try:
+                    saved = service.resources.record_light_cancellation(job)
+                except Exception as exc:
+                    job.update(reconciliation_pending=True, _pending_db_sync=True, _pending_record_cancellation=True)
+                    saved = job
+                    _log_diagnostic('light_cpu_record_cancellation_deferred', execution_id=job.get('execution_id'), error=exc)
             else:
                 saved = service.resources.reserve_light(job)
             if saved.get('execution_backend') != 'dsh':
@@ -304,22 +326,38 @@ class DshLightCpuProtocol:
             response['spawn'] = {'argv': [sys.executable, str(Path(__file__).with_name('light_cpu_dsh_child.py')),
                 str(directory / 'dsh-context.json')], 'cwd': str(directory), 'env': env}
         if ready:
-            response['result'] = copy.deepcopy({key: value for key, value in job.items() if key not in {'code', 'launch_token'}})
+            response['result'] = copy.deepcopy({key: value for key, value in job.items() if key not in _INTERNAL_JOB_KEYS})
         return response
 
-    def _cancel(self, job, reason):
+    def _cancel_db_independent(self, job, reason) -> bool:
         if job['state'] in TERMINAL or job['state'] in {'finalizing', 'reconciling'} or job.get('stop_requested'):
-            return
-        cancelled = {**job, 'stop_requested': True, 'stop_reason': reason, 'terminal_state': 'cancelled'}
+            return False
+        cancelled = {**_clean_job_for_db(job), 'stop_requested': True, 'stop_reason': reason, 'terminal_state': 'cancelled'}
         if not job.get('launch_token'):
             cancelled.update(state='finalizing', process_tree_exited=True, ended_at=iso_now(), reconciliation_pending=True)
         else:
             cancelled['state'] = 'stopping'
-        self.service.resources.update_light(cancelled)
+        cancelled['_pending_db_sync'] = True
+        # DB-independent stop actions FIRST: update in-memory state and write cancel.json.
         job.update(cancelled)
-        directory = Path(job['workspace_dir'])
-        if directory.exists():
-            _write_json(directory / 'cancel.json', {'launch_token': job.get('launch_token'), 'reason': reason})
+        workspace = job.get('workspace_dir')
+        if workspace:
+            directory = Path(workspace)
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                _write_json(directory / 'cancel.json', {'launch_token': job.get('launch_token'), 'reason': reason})
+            except OSError as exc:
+                _log_diagnostic('light_cpu_cancel_marker_failed', execution_id=job.get('execution_id'), error=exc)
+        return True
+
+    def _cancel(self, job, reason):
+        if not self._cancel_db_independent(job, reason):
+            return
+        try:
+            self.service.resources.update_light(_clean_job_for_db(job))
+            job.pop('_pending_db_sync', None)
+        except Exception as exc:
+            _log_diagnostic('light_cpu_cancel_db_sync_deferred', execution_id=job.get('execution_id'), error=exc)
         self._schedule(job)
 
     def _complete(self, job, payload):
@@ -331,27 +369,51 @@ class DshLightCpuProtocol:
         if exit_code is not None and type(exit_code) is not int:
             raise ValueError('Exit code must be an integer or null')
         if payload.get('process_tree_exited') is not True:
-            uncertain = {**job, 'state': 'stopping', 'completion_unconfirmed': True}
-            self.service.resources.update_light(uncertain)
+            already_deferred = bool(job.get('_pending_db_sync'))
+            uncertain = {**_clean_job_for_db(job), 'state': 'stopping', 'completion_unconfirmed': True}
             job.update(uncertain)
+            if not already_deferred:
+                try:
+                    self.service.resources.update_light(uncertain)
+                    job.pop('_pending_db_sync', None)
+                except Exception as exc:
+                    job['_pending_db_sync'] = True
+                    _log_diagnostic('light_cpu_complete_db_sync_deferred', execution_id=job.get('execution_id'), error=exc)
             return
         # A live receipt contradicts an exit claim even from the bound caller.
         if job.get('pid') and not _identity_exited(job['pid'], job.get('process_create_time')):
             raise ValueError('DSH process exit has not been confirmed')
         terminal = ('cancelled' if job.get('stop_requested') or payload.get('cancelled') or not self._allowed(job)
             else 'completed' if exit_code == 0 and not payload.get('error') else 'execution_failed')
-        finalizing = {**job, 'state': 'finalizing', 'terminal_state': terminal,
+        already_deferred = bool(job.get('_pending_db_sync'))
+        finalizing = {**_clean_job_for_db(job), 'state': 'finalizing', 'terminal_state': terminal,
             'exit_code': exit_code, 'process_tree_exited': True, 'ended_at': iso_now(),
             'reconciliation_pending': True, 'recovery_proof_reason': 'dsh_owner_confirmed_exit'}
         if payload.get('error'):
             finalizing['error'] = str(payload['error'])[:4000]
-        self.service.resources.update_light(finalizing)
         job.update(finalizing)
+        if not already_deferred:
+            try:
+                self.service.resources.update_light(finalizing)
+                job.pop('_pending_db_sync', None)
+            except Exception as exc:
+                job['_pending_db_sync'] = True
+                _log_diagnostic('light_cpu_complete_db_sync_deferred', execution_id=job.get('execution_id'), error=exc)
 
     def _inspect(self, job):
         service = self.service
         if service.closed.is_set() or job['state'] in TERMINAL or job['state'] == 'finalizing':
             return
+        workspace = job.get('workspace_dir')
+        if workspace and not job.get('stop_requested'):
+            cancel_path = Path(workspace) / 'cancel.json'
+            if cancel_path.exists():
+                try:
+                    marker = json.loads(cancel_path.read_text(encoding='utf-8'))
+                    cancel_reason = marker.get('reason') or 'cancel_marker_present'
+                except (OSError, ValueError):
+                    cancel_reason = 'cancel_marker_present'
+                self._cancel(job, cancel_reason)
         if not self._allowed(job):
             self._cancel(job, 'progress_gate_closed')
         if job['state'] == 'claimed' and not job.get('stop_requested'):
@@ -394,7 +456,7 @@ class DshLightCpuProtocol:
         from backend.persistence.store import Store
         service = self.service
         try:
-            final = copy.deepcopy(job)
+            final = copy.deepcopy(_clean_job_for_db(job))
             final['state'] = final.get('terminal_state', final['state'])
             if final['state'] == 'completed' and final.get('result_path'):
                 path = Path(final['result_path'])
@@ -420,6 +482,8 @@ class DshLightCpuProtocol:
             service.resources.update_light(final, terminal_proof=True)
             with service.lock:
                 job.update(final)
+                job.pop('_pending_db_sync', None)
+                job.pop('_pending_record_cancellation', None)
         except Exception:
             # Keep the immutable completion receipt for retries across restarts.
             pass
@@ -490,32 +554,65 @@ class DshLightCpuProtocol:
             except Exception:
                 continue
 
-    def maintain(self):
+    def _sync_pending_db(self, job) -> None:
         service = self.service
         with service.lock:
-            if service.closed.is_set():
+            if not job.get('_pending_db_sync'):
                 return
-            jobs = list(service.jobs.values())
-        for job in jobs:
-            eid = job['execution_id']
-            if eid in service._active or eid in self._reserving:
-                continue
-            if eid in self._restored or job.get('execution_backend') != 'dsh':
-                if job.get('reconciliation_pending'):
-                    self._reconcile_runner_job(job)
-                continue
+            clean = copy.deepcopy(_clean_job_for_db(job))
+            pending_record = bool(job.get('_pending_record_cancellation'))
+        if pending_record:
+            clean['reconciliation_pending'] = False
+            saved = service.resources.record_light_cancellation(clean)
             with service.lock:
-                if service.closed.is_set() or eid in service._active or eid in self._reserving:
+                job.update(saved)
+                job.pop('_pending_db_sync', None)
+                job.pop('_pending_record_cancellation', None)
+            return
+        terminal_proof = bool(clean.get('state') in TERMINAL and clean.get('process_tree_exited'))
+        service.resources.update_light(clean, terminal_proof=terminal_proof)
+        with service.lock:
+            if job.get('state') == clean.get('state') and bool(job.get('stop_requested')) == bool(clean.get('stop_requested')):
+                job.pop('_pending_db_sync', None)
+
+    def maintain(self):
+        if not self._maintain_lock.acquire(blocking=False):
+            return
+        try:
+            service = self.service
+            with service.lock:
+                if service.closed.is_set():
+                    return
+                jobs = list(service.jobs.values())
+            for job in jobs:
+                eid = job['execution_id']
+                if eid in service._active or eid in self._reserving:
                     continue
-                try:
-                    self._inspect(job)
-                    self._schedule(job)
-                except Exception:
-                    # Failed control/storage reads cannot prove exit or release.
+                if job.get('_pending_db_sync'):
+                    try:
+                        self._sync_pending_db(job)
+                    except Exception as exc:
+                        _log_diagnostic('light_cpu_pending_db_sync_retry', execution_id=eid, error=exc)
+                        continue
+                if eid in self._restored or job.get('execution_backend') != 'dsh':
+                    if job.get('reconciliation_pending'):
+                        self._reconcile_runner_job(job)
                     continue
+                with service.lock:
+                    if service.closed.is_set() or eid in service._active or eid in self._reserving:
+                        continue
+                    try:
+                        self._inspect(job)
+                        self._schedule(job)
+                    except Exception:
+                        # Failed control/storage reads cannot prove exit or release.
+                        continue
+        finally:
+            self._maintain_lock.release()
 
     def cancel_matching(self, predicate, reason):
         cancelled = []
+        matched_jobs = []
         with self.service.lock:
             # An old Runner may receive a late stop callback after handing its
             # lock to a replacement. Its stale snapshots cannot prove exit.
@@ -525,8 +622,24 @@ class DshLightCpuProtocol:
                 if job['execution_id'] in self._reserving:
                     continue
                 if job.get('execution_backend') == 'dsh' and predicate(job):
-                    self._cancel(job, reason)
-                    cancelled.append(job['execution_id'])
+                    try:
+                        if self._cancel_db_independent(job, reason):
+                            matched_jobs.append(job)
+                        cancelled.append(job['execution_id'])
+                    except Exception as exc:
+                        _log_diagnostic('light_cpu_cancel_matching_error', execution_id=job.get('execution_id'), reason=reason, error=exc)
+        if matched_jobs:
+            def sync_cancelled():
+                for job in matched_jobs:
+                    try:
+                        self._sync_pending_db(job)
+                    except Exception as exc:
+                        _log_diagnostic('light_cpu_cancel_db_sync_deferred', execution_id=job.get('execution_id'), error=exc)
+                    with self.service.lock:
+                        if not self.service.closed.is_set():
+                            self._schedule(job)
+
+            threading.Thread(target=sync_cancelled, name='light-cpu-cancel-sync', daemon=True).start()
         return cancelled
 
     def close(self):

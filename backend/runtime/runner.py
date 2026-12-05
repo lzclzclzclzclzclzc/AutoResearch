@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -17,6 +19,15 @@ from .runner_http import RunnerClient, create_app, main
 from .runner_resources import HELD, TERMINAL, ResourceConflict, ResourceService, host_memory_failure, read_metrics
 from .scientific_json import loads as scientific_loads
 from .scientific_json import numeric_status
+
+
+def _log_diagnostic(event: str, **fields: Any) -> None:
+    """Emit structured diagnostic JSON to stderr without raising."""
+    try:
+        payload = {"event": event, "timestamp": iso_now(), **fields}
+        sys.stderr.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+    except Exception:
+        pass
 
 
 class RunnerSupervisor:
@@ -62,6 +73,8 @@ class RunnerSupervisor:
         self._stop_reasons: dict[str, str] = {}
         self._stop_operations: dict[str, dict] = {}
         self._stopped_projects: set[str] = set()
+        self._stop_dispatched: set[str] = set()
+        self._pending_stop_dispatch: dict[str, str] = {}
         self._control_recoveries: dict[str, dict] = {}
         self._unbound_reconciling: set[str] = set()
         self._shutdown = threading.Event()
@@ -118,7 +131,7 @@ class RunnerSupervisor:
                     self.stop_project(run["research_id"], "control_restarted")
         self._control_epoch = epoch
         for rid, project in state.get("projects", {}).items():
-            if project.get("stopped") and rid not in self._stopped_projects:
+            if project.get("stopped") and rid not in self._stop_dispatched:
                 self.stop_project(rid, project.get("reason", "user_requested"))
         if hasattr(self.control, "register_supervisor"):
             self.control.register_supervisor(self.instance_id, f"{self._self_url}/stop-project")
@@ -580,6 +593,8 @@ class RunnerSupervisor:
         with self._state_lock:
             run = copy.deepcopy(self._operations.get(run_id))
         if run is None:
+            if process is not None:
+                threading.Thread(target=process.terminate, daemon=True).start()
             # A cancellation arriving before its start must still forbid that late start.
             self.journal.append(
                 {
@@ -606,7 +621,11 @@ class RunnerSupervisor:
         )
 
         def clean():
-            exited = process.terminate() if process else True
+            try:
+                exited = process.terminate() if process else True
+            except Exception as exc:
+                exited = False
+                _log_diagnostic("runner_process_terminate_error", experiment_run_id=run_id, error=exc)
             # A start still in its pre-create I/O stage observes cancelled before creating.
             with self._state_lock:
                 inflight = self._operations.get(run_id, {}).get("start_inflight")
@@ -621,13 +640,42 @@ class RunnerSupervisor:
         with self._creation_lock:
             self._stopped_projects.add(research_id)
             self._control_recoveries.pop(research_id, None)
-        if hasattr(self, "light_cpu"):
-            self.light_cpu.stop_project(research_id, reason)
         with self._state_lock:
             ids = [rid for rid, run in self._operations.items() if run.get("research_id") == research_id]
+        with self._creation_lock:
+            extra_ids = [
+                rid
+                for rid in self._processes
+                if rid not in ids and self._operations.get(rid, {}).get("research_id") == research_id
+            ]
+        all_ids = [*ids, *extra_ids]
+        stop_errors: list[tuple[str, Exception]] = []
         # No business database lookup is needed to stop every registered operation.
-        for rid in ids:
-            self.request_stop(rid, reason)
+        for rid in all_ids:
+            try:
+                self.request_stop(rid, reason)
+            except Exception as exc:
+                stop_errors.append((rid, exc))
+                _log_diagnostic(
+                    "runner_stop_project_run_error",
+                    research_id=research_id,
+                    run_id=rid,
+                    reason=reason,
+                    error=exc,
+                )
+        light_error: Exception | None = None
+        if hasattr(self, "light_cpu"):
+            try:
+                self.light_cpu.stop_project(research_id, reason)
+            except Exception as exc:
+                light_error = exc
+                _log_diagnostic("runner_stop_project_light_cpu_error", research_id=research_id, reason=reason, error=exc)
+        with self._creation_lock:
+            if light_error is None and not stop_errors:
+                self._stop_dispatched.add(research_id)
+                self._pending_stop_dispatch.pop(research_id, None)
+            else:
+                self._pending_stop_dispatch[research_id] = reason
         if research_id not in self._unbound_reconciling:
             self._unbound_reconciling.add(research_id)
 
@@ -639,11 +687,13 @@ class RunnerSupervisor:
                             return
                         except sqlite3.Error:
                             self._shutdown.wait(0.5)
+                except Exception as exc:
+                    _log_diagnostic("runner_release_unused_error", research_id=research_id, reason=reason, error=exc)
                 finally:
                     self._unbound_reconciling.discard(research_id)
 
             threading.Thread(target=release_unused, name=f"runner-unbound-{research_id}", daemon=True).start()
-        return {"research_id": research_id, "state": "terminating", "run_ids": ids}
+        return {"research_id": research_id, "state": "terminating", "run_ids": all_ids}
 
     def status(self, run_id: str | None = None) -> dict:
         if run_id:
@@ -719,19 +769,40 @@ class RunnerSupervisor:
             "metrics": metrics,
         }
 
+    def _retry_pending_stops(self) -> None:
+        with self._creation_lock:
+            pending = list(self._pending_stop_dispatch.items())
+        for rid, reason in pending:
+            try:
+                self.stop_project(rid, reason)
+            except Exception as exc:
+                _log_diagnostic("runner_retry_stop_project_error", research_id=rid, reason=reason, error=exc)
+
     def _deadlines(self) -> None:
         # A contended business write or slow control request cannot delay the local clock.
         while not self._shutdown.wait(0.1):
-            self.light_cpu.expire_due()
-            with self._state_lock:
-                expired = {
-                    run["research_id"]
-                    for run in self._operations.values()
-                    if run.get("state") not in TERMINAL and run.get("deadline_at", 0) <= time.time()
-                }
-            for rid in expired:
-                if rid not in self._stopped_projects:
-                    self.stop_project(rid, "time_limit_reached")
+            try:
+                try:
+                    self.light_cpu.expire_due()
+                except Exception as exc:
+                    _log_diagnostic("runner_deadlines_light_cpu_error", error=exc)
+                with self._state_lock:
+                    expired = {
+                        run["research_id"]
+                        for run in self._operations.values()
+                        if run.get("state") not in TERMINAL
+                        and run.get("deadline_at") is not None
+                        and run.get("deadline_at", 0) <= time.time()
+                    }
+                for rid in expired:
+                    if rid not in self._stop_dispatched:
+                        try:
+                            self.stop_project(rid, "time_limit_reached")
+                        except Exception as exc:
+                            _log_diagnostic("runner_deadlines_stop_project_error", research_id=rid, error=exc)
+                self._retry_pending_stops()
+            except Exception as exc:
+                _log_diagnostic("runner_deadlines_loop_error", error=exc)
 
     def _sample(self, run: dict) -> None:
         try:
@@ -778,42 +849,49 @@ class RunnerSupervisor:
         last_control = 0.0
         last_sample: dict[str, float] = {}
         while not self._shutdown.wait(0.1):
-            if time.monotonic() - last_control >= 0.5:
-                last_control = time.monotonic()
-                try:
-                    self._connect_control()
-                except Exception:
-                    pass  # _connect_control already fenced and interrupted active work.
-            with self._state_lock:
-                operations = [(rid, copy.deepcopy(run)) for rid, run in self._operations.items()]
-            for rid, run in operations:
-                if run.get("reconciliation_pending") and run.get("process_tree_exited"):
-                    run["state"] = run.get("terminal_state", run["state"])
-                    self._finish(run, True)
-                    continue
-                if run.get("state") in TERMINAL:
-                    continue
-                if run.get("deadline_at", 0) <= time.time():
-                    self.stop_project(run["research_id"], "time_limit_reached")
-                    continue
-                if run.get("start_inflight"):
-                    continue
-                process = self._processes.get(rid)
-                if process:
+            try:
+                if time.monotonic() - last_control >= 0.5:
+                    last_control = time.monotonic()
                     try:
-                        code = process.poll()
-                        if code is not None:
-                            # Children that outlive the parent must also finish before release.
-                            exited = process.terminate() if process.tree_alive() else True
-                            run.update(state="completed" if code == 0 else "execution_failed", exit_code=code)
-                            self._finish(run, exited)
-                        elif time.monotonic() - last_sample.get(rid, 0) >= 5:
-                            last_sample[rid] = time.monotonic()
-                            self._sample(run)
+                        self._connect_control()
                     except Exception:
-                        with self._state_lock:
-                            self._operations[rid].update(state="reconciling", reconciliation_pending=True)
-                        self.request_stop(rid, "process_state_unknown")
+                        pass  # _connect_control already fenced and interrupted active work.
+                self._retry_pending_stops()
+                with self._state_lock:
+                    operations = [(rid, copy.deepcopy(run)) for rid, run in self._operations.items()]
+                for rid, run in operations:
+                    try:
+                        if run.get("reconciliation_pending") and run.get("process_tree_exited"):
+                            run["state"] = run.get("terminal_state", run["state"])
+                            self._finish(run, True)
+                            continue
+                        if run.get("state") in TERMINAL:
+                            continue
+                        if run.get("deadline_at") is not None and run.get("deadline_at", 0) <= time.time() and run["research_id"] not in self._stop_dispatched:
+                            self.stop_project(run["research_id"], "time_limit_reached")
+                            continue
+                        if run.get("start_inflight"):
+                            continue
+                        process = self._processes.get(rid)
+                        if process:
+                            try:
+                                code = process.poll()
+                                if code is not None:
+                                    # Children that outlive the parent must also finish before release.
+                                    exited = process.terminate() if process.tree_alive() else True
+                                    run.update(state="completed" if code == 0 else "execution_failed", exit_code=code)
+                                    self._finish(run, exited)
+                                elif time.monotonic() - last_sample.get(rid, 0) >= 5:
+                                    last_sample[rid] = time.monotonic()
+                                    self._sample(run)
+                            except Exception:
+                                with self._state_lock:
+                                    self._operations[rid].update(state="reconciling", reconciliation_pending=True)
+                                self.request_stop(rid, "process_state_unknown")
+                    except Exception as exc:
+                        _log_diagnostic("runner_monitor_operation_error", experiment_run_id=rid, error=exc)
+            except Exception as exc:
+                _log_diagnostic("runner_monitor_loop_error", error=exc)
 
     def close(self) -> None:
         self._shutdown.set()
