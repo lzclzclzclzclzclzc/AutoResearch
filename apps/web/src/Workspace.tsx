@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -13,14 +13,14 @@ import {
   Play,
   Workflow,
 } from 'lucide-react';
-import { api, duration, label, terminal, write } from './api';
+import { api, ensureSession, label, terminal, write } from './api';
 import type { Data } from './api';
 import { Empty, ErrorNotice } from './App';
 import { activeArbitration, arbitrationPhase } from './arbitrations';
 import Chat from './components/Chat';
 import ResearchGraph from './components/ResearchGraph';
 import { Evidence, Memory, Reports, eventLabel } from './components/WorkspaceEvidence';
-import WorkspaceHeader from './components/WorkspaceHeader';
+import WorkspaceHeader, { LiveDuration } from './components/WorkspaceHeader';
 import WorkspacePanels from './components/WorkspacePanels';
 import { projectHistory } from './history';
 import { timelineQueryOptions } from './timeline';
@@ -113,6 +113,33 @@ const WORKSPACE_TABS: [string, string, typeof Workflow][] = [
   ['reports', '阶段报告', FileText],
 ];
 
+const EMPTY_OBJECT: Data = {};
+const EMPTY_ARRAY: Data[] = [];
+const STREAM_INVALIDATE_DELAY_MS = 350;
+const STRUCTURAL_INVALIDATE_DELAY_MS = 200;
+const SSE_RECONNECT_BASE_MS = 1000;
+const SSE_RECONNECT_MAX_MS = 30000;
+const STRUCTURAL_QUERY_KEYS = [
+  'snapshot',
+  'timeline',
+  'conversations',
+  'edge-messages',
+  'agent-executions',
+  'tool-calls',
+  'arbitrations',
+  'arbitration',
+  'memory',
+  'reports',
+] as const;
+
+export function isDeltaStreamEvent(eventType?: string): boolean {
+  return eventType === 'message.delta';
+}
+
+export function sseReconnectDelayMs(attempt: number): number {
+  return Math.min(SSE_RECONNECT_MAX_MS, SSE_RECONNECT_BASE_MS * 2 ** Math.max(0, attempt));
+}
+
 export default function Workspace({ history = false }: { history?: boolean }) {
   const { id = '' } = useParams();
   const client = useQueryClient();
@@ -123,11 +150,10 @@ export default function Workspace({ history = false }: { history?: boolean }) {
   const [busy, setBusy] = useState('');
   const [exportUrl, setExportUrl] = useState('');
   const [streamRevision, setStreamRevision] = useState(0);
-  const [tick, setTick] = useState(Date.now());
   const [replaySeq, setReplaySeq] = useState(0);
   const [playing, setPlaying] = useState(false);
   const seq = useRef(0);
-  const timeout = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectAttempt = useRef(0);
 
   const snapshot = useQuery({
     queryKey: ['snapshot', id],
@@ -143,18 +169,33 @@ export default function Workspace({ history = false }: { history?: boolean }) {
   const timeline = useQuery(timelineQueryOptions(id, history));
 
   useEffect(() => {
-    const timer = setInterval(() => setTick(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
     seq.current = 0;
+    reconnectAttempt.current = 0;
     setConnected(false);
   }, [id, history]);
 
   useEffect(() => {
     if (!snapshot.data || history) return;
     seq.current = Math.max(seq.current, snapshot.data.snapshot_seq || 0);
+    let closedByEffect = false;
+    let reconnecting = false;
+    let deltaTimer: ReturnType<typeof setTimeout> | null = null;
+    let structuralTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    const deltaConversations = new Set<string>();
+    const deltaEdges = new Set<string>();
+    let deltaFallback = false;
+
+    const clearDeltaQueue = () => {
+      if (deltaTimer) {
+        clearTimeout(deltaTimer);
+        deltaTimer = null;
+      }
+      deltaConversations.clear();
+      deltaEdges.clear();
+      deltaFallback = false;
+    };
+
     const source = new EventSource(`/api/research/${id}/events?after=${seq.current}`);
     const receive = (event: MessageEvent) => {
       let item: Data;
@@ -165,42 +206,89 @@ export default function Workspace({ history = false }: { history?: boolean }) {
       }
       if (item.seq && item.seq <= seq.current) return;
       seq.current = Math.max(seq.current, item.seq || 0);
-      if (!timeout.current) {
-        timeout.current = setTimeout(() => {
-          for (const key of [
-            'snapshot',
-            'conversations',
-            'edge-messages',
-            'agent-executions',
-            'tool-calls',
-            'arbitrations',
-            'arbitration',
-          ]) {
+      const kind = item.type || event.type;
+
+      if (isDeltaStreamEvent(kind)) {
+        if (item.conversation_id) deltaConversations.add(String(item.conversation_id));
+        if (item.edge_id) deltaEdges.add(String(item.edge_id));
+        if (!item.conversation_id && !item.edge_id) deltaFallback = true;
+        if (!deltaTimer) {
+          deltaTimer = setTimeout(() => {
+            const convIds = [...deltaConversations];
+            const edgeIds = [...deltaEdges];
+            const needsFallback = deltaFallback;
+            deltaConversations.clear();
+            deltaEdges.clear();
+            deltaFallback = false;
+            deltaTimer = null;
+            for (const convId of convIds) {
+              void client.invalidateQueries({ queryKey: ['messages', convId] });
+            }
+            for (const edgeId of edgeIds) {
+              void client.invalidateQueries({ queryKey: ['edge-messages', id, edgeId] });
+            }
+            if (needsFallback) {
+              void client.invalidateQueries({ queryKey: ['messages'] });
+            }
+          }, STREAM_INVALIDATE_DELAY_MS);
+        }
+        return;
+      }
+
+      if (!structuralTimer) {
+        structuralTimer = setTimeout(() => {
+          clearDeltaQueue();
+          for (const key of STRUCTURAL_QUERY_KEYS) {
             void client.invalidateQueries({ queryKey: [key, id] });
           }
           void client.invalidateQueries({ queryKey: ['messages'] });
-          timeout.current = null;
-        }, 200);
+          structuralTimer = null;
+        }, STRUCTURAL_INVALIDATE_DELAY_MS);
       }
     };
 
     eventTypes.forEach(type => source.addEventListener(type, receive as EventListener));
     source.onmessage = receive;
-    source.onopen = () => setConnected(true);
-    source.onerror = () => setConnected(false);
+    source.onopen = () => {
+      reconnectAttempt.current = 0;
+      setConnected(true);
+    };
+    source.onerror = () => {
+      setConnected(false);
+      if (closedByEffect || reconnecting) return;
+      reconnecting = true;
+      source.close();
+      // Refresh local session cookie + CSRF token so a 401/rotated session recovers SSE cleanly.
+      void ensureSession(true).finally(() => {
+        if (closedByEffect) return;
+        const delay = sseReconnectDelayMs(reconnectAttempt.current);
+        reconnectAttempt.current = Math.min(reconnectAttempt.current + 1, 10);
+        reconnectTimer = setTimeout(() => {
+          if (!closedByEffect) setStreamRevision(s => s + 1);
+        }, delay);
+      });
+    };
     source.addEventListener('snapshot_required', () => {
+      closedByEffect = true;
       source.close();
       void snapshot.refetch().then(result => {
         seq.current = result.data?.snapshot_seq || 0;
+        reconnectAttempt.current = 0;
         setStreamRevision(s => s + 1);
       });
     });
 
     return () => {
+      closedByEffect = true;
       source.close();
-      if (timeout.current) {
-        clearTimeout(timeout.current);
-        timeout.current = null;
+      clearDeltaQueue();
+      if (structuralTimer) {
+        clearTimeout(structuralTimer);
+        structuralTimer = null;
+      }
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
       }
     };
     // Snapshot updates are driven by the existing subscription, which keeps its server cursor.
@@ -228,27 +316,22 @@ export default function Workspace({ history = false }: { history?: boolean }) {
     return () => clearInterval(timer);
   }, [playing, timeline.data]);
 
-  const data = snapshot.data || {};
-  const p = data.project || {};
-  const c = control.data || {};
+  const data = snapshot.data || EMPTY_OBJECT;
+  const timelineData = timeline.data || EMPTY_ARRAY;
+  const p = data.project || EMPTY_OBJECT;
+  const c = control.data || EMPTY_OBJECT;
   const controlStopped = Boolean(c.stop_id || (c.stopped && c.state !== 'unknown'));
   const stopped = controlStopped || terminal(p.status) || p.status === 'terminating';
   const status = controlStopped && !terminal(p.status) ? 'terminating' : p.status;
   const selectedTime = history
-    ? timeline.data?.filter(e => e.seq <= replaySeq).at(-1)?.occurred_at || p.created_at
+    ? timelineData.filter(e => e.seq <= replaySeq).at(-1)?.occurred_at || p.created_at
     : undefined;
   const endAt =
     selectedTime ||
     p.completed_at ||
     p.terminated_at ||
     (terminal(p.status) ? p.stop_requested_at : undefined);
-  const asOf = endAt ? new Date(endAt).getTime() : tick;
-  const remaining = p.deadline_at
-    ? (new Date(p.deadline_at).getTime() - asOf) / 1000
-    : p.max_runtime_seconds || 0;
-  const elapsed = p.started_at
-    ? Math.max(0, (asOf - new Date(p.started_at).getTime()) / 1000)
-    : 0;
+  const historyAsOf = history && endAt ? new Date(endAt).getTime() : undefined;
 
   const command = async (kind: string) => {
     setBusy(kind);
@@ -275,21 +358,26 @@ export default function Workspace({ history = false }: { history?: boolean }) {
     }
   };
 
-  const maxSeq = timeline.data?.at(-1)?.seq || data.snapshot_seq || 1;
-  const replayEvents = (
-    history ? (timeline.data || []).filter(e => e.seq <= replaySeq) : data.recent_events || []
-  ).filter(
-    (e: Data) =>
-      ![
-        'agent.output_delta',
-        'agent.stream_event',
-        'agent.runtime_event',
-        'message.started',
-        'message.delta',
-      ].includes(e.type),
+  const maxSeq = timelineData.at(-1)?.seq || data.snapshot_seq || 1;
+  const replayEvents = useMemo(
+    () =>
+      (history ? timelineData.filter(e => e.seq <= replaySeq) : data.recent_events || []).filter(
+        (e: Data) =>
+          ![
+            'agent.output_delta',
+            'agent.stream_event',
+            'agent.runtime_event',
+            'message.started',
+            'message.delta',
+          ].includes(e.type),
+      ),
+    [history, timelineData, replaySeq, data.recent_events],
   );
-  const evidenceAt = history ? projectHistory(data, timeline.data || [], replaySeq) : data;
-  const replayLines: Data[] = evidenceAt.lines || [];
+  const evidenceAt = useMemo(
+    () => (history ? projectHistory(data, timelineData, replaySeq) : data),
+    [history, data, timelineData, replaySeq],
+  );
+  const replayLines: Data[] = evidenceAt.lines || EMPTY_ARRAY;
 
   const linePhase = (line: Data) => {
     if (line.phase === 'retry_wait' || line.phase === 'waiting_dependencies') {
@@ -323,12 +411,12 @@ export default function Workspace({ history = false }: { history?: boolean }) {
       <div className="workspace-meta">
         <div>
           <Clock3 size={14} />
-          <span>
-            已用 <b className="mono">{duration(elapsed)}</b>
-          </span>
-          <span>
-            剩余 <b className="mono">{duration(remaining)}</b>
-          </span>
+          <LiveDuration
+            startedAt={p.started_at}
+            deadlineAt={p.deadline_at}
+            maxRuntimeSeconds={p.max_runtime_seconds}
+            endAt={endAt}
+          />
           <span className="muted time-note">暂停仍计时</span>
         </div>
         <div className="connection-state">
@@ -504,7 +592,7 @@ export default function Workspace({ history = false }: { history?: boolean }) {
           ) : tab === 'evidence' ? (
             <Evidence snapshot={evidenceAt} />
           ) : tab === 'memory' ? (
-            <Memory researchId={id} asOf={history ? asOf : undefined} />
+            <Memory researchId={id} asOf={historyAsOf} />
           ) : (
             <Reports reports={evidenceAt.reports || []} />
           )}

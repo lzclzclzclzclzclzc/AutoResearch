@@ -4,16 +4,32 @@ let capability: string | undefined;
 let bootstrap: Promise<void> | undefined;
 export const requestId = () => crypto.randomUUID();
 
-export async function api<T = Data>(path: string, init?: RequestInit, sessionRetry = true): Promise<T> {
+export async function ensureSession(forceRefresh = false): Promise<boolean> {
+  if (forceRefresh) {
+    capability = undefined;
+    bootstrap = undefined;
+  }
   if (!bootstrap) {
-    bootstrap = fetch('/api/session', { credentials: 'same-origin' }).then(async response => {
-      if (response.ok) {
-        const body = await response.json();
-        capability = body.csrf_token || body.capability || body.token;
-      }
-    }).catch(() => undefined);
+    let ok = false;
+    bootstrap = fetch('/api/session', { credentials: 'same-origin' })
+      .then(async response => {
+        if (response.ok) {
+          const body = await response.json();
+          capability = body.csrf_token || body.capability || body.token;
+          ok = true;
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!ok) bootstrap = undefined;
+      });
   }
   await bootstrap;
+  return Boolean(capability);
+}
+
+export async function api<T = Data>(path: string, init?: RequestInit, sessionRetry = true): Promise<T> {
+  await ensureSession();
   const headers = new Headers(init?.headers);
   if (init?.body) headers.set('Content-Type', 'application/json');
   if (capability) { headers.set('X-CSRF-Token', capability); headers.set('X-Local-Capability', capability); }
@@ -23,7 +39,7 @@ export async function api<T = Data>(path: string, init?: RequestInit, sessionRet
     const error = await response.json().catch(() => ({}));
     const detail = error.detail || error;
     if (sessionRetry && (response.status === 401 || (response.status === 403 && detail.code === 'csrf_rejected'))) {
-      capability = undefined; bootstrap = undefined;
+      await ensureSession(true);
       return api<T>(path, init, false);
     }
     throw new Error(typeof detail === 'string' ? detail : detail.message || (Array.isArray(detail) ? detail.map((x: Data) => x.msg).join('；') : `请求失败 (${response.status})`));

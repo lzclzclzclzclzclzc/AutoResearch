@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { ArrowUpRight } from 'lucide-react';
 import type { Data } from '../api';
 import { godValidationLabels } from '../arbitrations';
@@ -6,12 +7,14 @@ import DiscussionVote from './DiscussionVote';
 import { Markdown } from './Markdown';
 import ToolCall from './ToolCall';
 
+const renderMarkdown = (content: string) => <Markdown content={content} />;
+
 export function MessageContent({ message }: { message: Data }) {
   const vote = discussionVote(message);
   if (vote) {
     return (
       <>
-        <DiscussionVote vote={vote} markdown={content => <Markdown content={content} />} />
+        <DiscussionVote vote={vote} markdown={renderMarkdown} />
         {message.received_after_stop && (
           <p className="message-provenance">停止后收到，已保留记录，未执行交接。</p>
         )}
@@ -70,21 +73,23 @@ function avatarInitial(sender: string): string {
   return 'S';
 }
 
-export default function ChatMessageItem({
-  message,
-  previousMessage,
-  selected,
-  onSelect,
-  onShowReference,
-  onJumpArbitration,
-}: {
+type ChatMessageItemProps = {
   message: Data;
   previousMessage?: Data;
   selected: string | null;
   onSelect: (id: string) => void;
   onShowReference: (messageId: string) => void;
   onJumpArbitration: (arbitrationId: string) => void;
-}) {
+};
+
+function ChatMessageItem({
+  message,
+  previousMessage,
+  selected,
+  onSelect,
+  onShowReference,
+  onJumpArbitration,
+}: ChatMessageItemProps) {
   const sender = message.sender?.id || message.authored_by_agent_id || 'system';
   const showRoundDivider =
     message.discussion_round && message.discussion_round !== previousMessage?.discussion_round;
@@ -169,3 +174,19 @@ export default function ChatMessageItem({
     </article>
   );
 }
+
+function areMessageItemPropsEqual(
+  prev: ChatMessageItemProps,
+  next: ChatMessageItemProps,
+): boolean {
+  return (
+    prev.message === next.message &&
+    prev.previousMessage?.discussion_round === next.previousMessage?.discussion_round &&
+    (!next.message.arbitration_id || (prev.selected === 'god') === (next.selected === 'god')) &&
+    prev.onSelect === next.onSelect &&
+    prev.onShowReference === next.onShowReference &&
+    prev.onJumpArbitration === next.onJumpArbitration
+  );
+}
+
+export default memo(ChatMessageItem, areMessageItemPropsEqual);

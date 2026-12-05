@@ -42,6 +42,25 @@ export default function App() {
   const health = useQuery({ queryKey: ['health'], queryFn: () => api('/api/health'), refetchInterval: 15000 });
   const projects = useQuery({ queryKey: ['projects'], queryFn: () => api('/api/research'), refetchInterval: 5000 });
   const active = items(projects.data).filter(p => ['running', 'queued', 'paused', 'blocked'].includes(p.status)).length;
+  const healthStatus = health.data?.status;
+  const isHealthOk = !health.isError && healthStatus === 'ok';
+  const isHealthDegraded = !health.isError && Boolean(health.data) && !isHealthOk;
+  const degradedReasons: string[] = [];
+  if (isHealthDegraded && health.data) {
+    if (health.data.database && health.data.database !== 'available') degradedReasons.push('数据库');
+    if (health.data.control && !health.data.control.available) degradedReasons.push('控制通道');
+    if (health.data.control?.journal_unknown) degradedReasons.push('控制日志');
+    if (health.data.worker && !health.data.worker.available) degradedReasons.push('Worker');
+  }
+  const healthMessage = health.isError
+    ? '连接不可用'
+    : !health.data
+      ? '正在连接…'
+      : isHealthOk
+        ? '已连接 · 仅本机访问'
+        : degradedReasons.length
+          ? `服务降级（${degradedReasons.join('、')}异常）`
+          : '服务降级 · 部分组件不可用';
   return <div className="app-shell">
     <div className="mobile-header"><button className="icon-button" aria-label="打开导航" onClick={() => setOpen(!open)}>{open ? <X size={20} /> : <Menu size={20} />}</button><Link to="/" className="brand"><Mark />AutoResearch</Link><div className="mobile-header-actions"><Link to="/research/new" className="icon-button" aria-label="新建研究"><Plus size={20}/></Link><ThemeToggle dark={theme === 'dark'} onToggle={toggleTheme}/></div></div>
     <aside className={`sidebar ${open ? 'is-open' : ''}`}>
@@ -56,7 +75,7 @@ export default function App() {
         <NavLink to="/settings/resources"><Cpu size={17} />计算资源</NavLink>
       </nav>
       <div className="sidebar-foot">
-        <div className="local-status"><span className={`connection-dot ${health.isError ? 'off' : ''}`} /><div>本机服务<span>{health.isError ? '连接不可用' : health.data ? '已连接 · 仅本机访问' : '正在连接…'}</span></div><Activity size={15} /></div>
+        <div className={`local-status${isHealthDegraded ? ' is-degraded' : health.isError ? ' is-error' : ''}`} title={healthMessage}><span className={`connection-dot ${health.isError ? 'error' : isHealthDegraded ? 'degraded' : !health.data ? 'off' : ''}`} /><div>本机服务<span>{healthMessage}</span></div><Activity size={15} /></div>
       </div>
     </aside>
     <div className="main-frame">

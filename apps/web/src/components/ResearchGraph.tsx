@@ -28,6 +28,52 @@ const RoleNode = memo(function RoleNode({ id, data, selected }: NodeProps) {
 });
 const nodeTypes = { role: RoleNode };
 
+function safeGetStorageItem(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSetStorageItem(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* Graph rendering and interactions still work without persistent storage. */
+  }
+}
+
+function safeRemoveStorageItem(key: string): void {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    /* Ignore restricted storage errors. */
+  }
+}
+
+export function readStorageRecord<T extends Record<string, unknown>>(key: string): T {
+  const raw = safeGetStorageItem(key);
+  if (!raw) return {} as T;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as T)
+      : ({} as T);
+  } catch {
+    safeRemoveStorageItem(key);
+    return {} as T;
+  }
+}
+
+export function writeStorageRecord(key: string, value: Record<string, unknown>): void {
+  try {
+    safeSetStorageItem(key, JSON.stringify(value));
+  } catch {
+    /* Ignore serialization or restricted storage errors. */
+  }
+}
+
 export default function ResearchGraph({ topology, lines, agents, arbitrations = [], watchdogEvents = [], researchId, executionStopped = false, onChoose }: { topology: Data; lines: Data[]; agents: Data[]; arbitrations?: Data[]; watchdogEvents?: Data[]; researchId: string; executionStopped?: boolean; onChoose?: () => void }) {
   const collapsed = useGraphView(s => s.collapsed); const select = useGraphView(s => s.select);
   const selected = useGraphView(s => s.selected); const kind = useGraphView(s => s.selectionKind);
@@ -39,10 +85,22 @@ export default function ResearchGraph({ topology, lines, agents, arbitrations = 
   const activeScope = scope || (lineIds.length > 3 ? lineIds[0] : 'all');
   const structure = JSON.stringify(raw.map(n => [n.id,n.parentId,n.data?.member_count]));
   const collapsedKey = JSON.stringify(collapsed);
-  useEffect(()=>{select(null);setScope('');try{setReadMarks(JSON.parse(localStorage.getItem(`autoresearch:read:${researchId}`)||'{}'));}catch{setReadMarks({});}},[researchId,select]);
+  useEffect(() => {
+    select(null);
+    setScope('');
+    setReadMarks(readStorageRecord<Record<string, { seq: number; count: number }>>(`autoresearch:read:${researchId}`));
+  }, [researchId, select]);
   const selectedSeq = raw.find(n=>n.id===selected)?.data?.latest_message_seq || 0;
   const selectedCount = raw.find(n=>n.id===selected)?.data?.message_count || 0;
-  useEffect(()=>{if(!selected || kind!=='node' || !selectedSeq)return;setReadMarks(old=>{if((old[selected]?.seq||0)>=selectedSeq)return old;const next={...old,[selected]:{seq:selectedSeq,count:selectedCount}};localStorage.setItem(`autoresearch:read:${researchId}`,JSON.stringify(next));return next;});},[selected,selectedSeq,selectedCount,researchId,kind]);
+  useEffect(() => {
+    if (!selected || kind !== 'node' || !selectedSeq) return;
+    setReadMarks(old => {
+      if ((old[selected]?.seq || 0) >= selectedSeq) return old;
+      const next = { ...old, [selected]: { seq: selectedSeq, count: selectedCount } };
+      writeStorageRecord(`autoresearch:read:${researchId}`, next);
+      return next;
+    });
+  }, [selected, selectedSeq, selectedCount, researchId, kind]);
   useEffect(() => {
     let alive = true;
     const visible = raw.filter(n => (!n.data?.line_id || activeScope === 'all' || n.data.line_id === activeScope) && (!n.parentId || collapsed[n.parentId]));
@@ -57,7 +115,7 @@ export default function ResearchGraph({ topology, lines, agents, arbitrations = 
     });
     void Promise.all(graphs).then(results => {
       if (!alive) return;
-      const saved = JSON.parse(localStorage.getItem(`autoresearch:layout-v2:${researchId}:${activeScope}`) || '{}');
+      const saved = readStorageRecord<Record<string, Data>>(`autoresearch:layout-v2:${researchId}:${activeScope}`);
       const globalHeight = Math.max(94,...roots.filter(n => !n.data.line_id).map(height));
       const topNodes = roots.map(n => {
         let pos: Data;
@@ -90,5 +148,5 @@ export default function ResearchGraph({ topology, lines, agents, arbitrations = 
   }), [nodes, raw, lines, agents, arbitrations, watchdogEvents, selected, kind, collapsed,readMarks,executionStopped]);
   const edges = useMemo(() => rawEdges.filter(e => nodes.some(n => n.id === e.source) && nodes.some(n => n.id === e.target)).map(e => ({ ...e, id: e.id, source: e.source, target: e.target, type: 'smoothstep', label: selected === e.id ? e.label : e.data?.message_count ? String(e.data.message_count) : '', selected: kind === 'edge' && selected === e.id, markerEnd: { type: MarkerType.ArrowClosed, width: 13, height: 13, color: selected === e.id ? 'var(--graph-edge-active)' : 'var(--graph-edge)' }, style: { stroke: selected === e.id ? 'var(--graph-edge-active)' : 'var(--graph-edge)', strokeWidth: selected === e.id ? 2 : 1.2 }, labelStyle: { fontSize: 11, fill: 'var(--graph-label)' }, labelBgStyle: { fill: 'var(--graph-surface)' }, interactionWidth: 22 })), [rawEdges, nodes, selected, kind]);
   const changes = (changes: NodeChange[]) => setNodes(ns => applyNodeChanges(changes, ns));
-  return <div className="graph-wrap"><div className="graph-caption"><span><span className="connection-dot"/>研究组织</span><select aria-label="查看研究线" value={activeScope} onChange={e => setScope(e.target.value)}><option value="all">全部研究线</option>{lineIds.map(l => <option key={l} value={l}>{l.replace('line-','研究线 ')}</option>)}</select></div>{layoutError && <div className="notice">自动布局不可用，已使用基础布局。</div>}<ReactFlow key={activeScope} nodes={stateNodes} edges={edges} nodeTypes={nodeTypes} onNodesChange={changes} onNodeClick={(_, n) => { select(n.id); onChoose?.(); }} onEdgeClick={(_, e) => { select(e.id, 'edge'); onChoose?.(); }} onPaneClick={() => select(null)} onNodeDragStop={(_, n) => { if (n.parentId) return; const storageKey=`autoresearch:layout-v2:${researchId}:${activeScope}`; const saved = JSON.parse(localStorage.getItem(storageKey) || '{}'); saved[n.id] = n.position; localStorage.setItem(storageKey, JSON.stringify(saved)); }} fitView fitViewOptions={{ padding: 0.12 }} minZoom={0.2} maxZoom={1.6} nodesConnectable={false} deleteKeyCode={null} proOptions={{ hideAttribution: true }}><Background color="var(--graph-grid)" gap={20} size={1}/><Controls showInteractive={false}/><MiniMap pannable zoomable nodeColor={n => n.data.status === 'running' ? 'var(--accent)' : 'var(--graph-minimap-node)'} maskColor="var(--graph-minimap-mask)"/></ReactFlow><div className="graph-legend"><span><Users size={13}/>Group 可展开成员</span><span><MessageSquare size={13}/>连线关联实际交接</span><span className="text-button"><Expand size={13}/>拖动调整布局</span></div></div>;
+  return <div className="graph-wrap"><div className="graph-caption"><span><span className="connection-dot"/>研究组织</span><select aria-label="查看研究线" value={activeScope} onChange={e => setScope(e.target.value)}><option value="all">全部研究线</option>{lineIds.map(l => <option key={l} value={l}>{l.replace('line-','研究线 ')}</option>)}</select></div>{layoutError && <div className="notice">自动布局不可用，已使用基础布局。</div>}<ReactFlow key={activeScope} nodes={stateNodes} edges={edges} nodeTypes={nodeTypes} onNodesChange={changes} onNodeClick={(_, n) => { select(n.id); onChoose?.(); }} onEdgeClick={(_, e) => { select(e.id, 'edge'); onChoose?.(); }} onPaneClick={() => select(null)} onNodeDragStop={(_, n) => { if (n.parentId) return; const storageKey = `autoresearch:layout-v2:${researchId}:${activeScope}`; const saved = readStorageRecord<Record<string, unknown>>(storageKey); saved[n.id] = n.position; writeStorageRecord(storageKey, saved); }} fitView fitViewOptions={{ padding: 0.12 }} minZoom={0.2} maxZoom={1.6} nodesConnectable={false} deleteKeyCode={null} proOptions={{ hideAttribution: true }}><Background color="var(--graph-grid)" gap={20} size={1}/><Controls showInteractive={false}/><MiniMap pannable zoomable nodeColor={n => n.data.status === 'running' ? 'var(--accent)' : 'var(--graph-minimap-node)'} maskColor="var(--graph-minimap-mask)"/></ReactFlow><div className="graph-legend"><span><Users size={13}/>Group 可展开成员</span><span><MessageSquare size={13}/>连线关联实际交接</span><span className="text-button"><Expand size={13}/>拖动调整布局</span></div></div>;
 }

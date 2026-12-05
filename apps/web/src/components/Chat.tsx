@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ArrowDown, ChevronLeft, MessageSquare, Search } from 'lucide-react';
@@ -236,25 +236,48 @@ export default function Chat({
     getItemKey: i => visible[i]?.message_id || i,
   });
 
-  async function showReference(messageId: string) {
-    const request = ++referenceRequest.current;
-    setReferenceError(null);
-    setReference(null);
-    const index = visible.findIndex(message => message.message_id === messageId);
-    if (index >= 0) {
-      atBottom.current = false;
-      virtual.scrollToIndex(index, { align: 'start' });
-      return;
-    }
-    try {
-      const message = await api(
-        `/api/research/${researchId}/messages/${encodeURIComponent(messageId)}${replaySeq !== undefined ? `?at_seq=${replaySeq}` : ''}`,
-      );
-      if (request === referenceRequest.current) setReference(message);
-    } catch (error) {
-      if (request === referenceRequest.current) setReferenceError(error as Error);
-    }
-  }
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const virtualRef = useRef(virtual);
+  virtualRef.current = virtual;
+
+  const showReference = useCallback(
+    async (messageId: string) => {
+      const request = ++referenceRequest.current;
+      setReferenceError(null);
+      setReference(null);
+      const index = visibleRef.current.findIndex(message => message.message_id === messageId);
+      if (index >= 0) {
+        atBottom.current = false;
+        virtualRef.current.scrollToIndex(index, { align: 'start' });
+        return;
+      }
+      try {
+        const message = await api(
+          `/api/research/${researchId}/messages/${encodeURIComponent(messageId)}${replaySeq !== undefined ? `?at_seq=${replaySeq}` : ''}`,
+        );
+        if (request === referenceRequest.current) setReference(message);
+      } catch (error) {
+        if (request === referenceRequest.current) setReferenceError(error as Error);
+      }
+    },
+    [researchId, replaySeq],
+  );
+
+  const handleSelect = useCallback((target: string) => select(target), [select]);
+  const handleShowReference = useCallback(
+    (messageId: string) => {
+      void showReference(messageId);
+    },
+    [showReference],
+  );
+  const handleJumpArbitration = useCallback(
+    (arbitrationId: string) => {
+      conversationJump.current = `${researchId}:god:${arbitrationId}`;
+      select('god');
+    },
+    [researchId, select],
+  );
 
   const newest = visible.at(-1)?.message_id || '';
   const newestLength =
@@ -461,12 +484,9 @@ export default function Chat({
                         message={m}
                         previousMessage={previous}
                         selected={selected}
-                        onSelect={target => select(target)}
-                        onShowReference={id => void showReference(id)}
-                        onJumpArbitration={arbitrationId => {
-                          conversationJump.current = `${researchId}:god:${arbitrationId}`;
-                          select('god');
-                        }}
+                        onSelect={handleSelect}
+                        onShowReference={handleShowReference}
+                        onJumpArbitration={handleJumpArbitration}
                       />
                     </div>
                   );

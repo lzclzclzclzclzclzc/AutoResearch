@@ -1,7 +1,50 @@
+import { useEffect, useState } from 'react';
 import { ArrowDownToLine, ArrowLeft, Pause, Play, Square } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { duration } from '../api';
 import type { Data } from '../api';
 import { Status } from '../App';
+
+export function LiveDuration({
+  startedAt,
+  deadlineAt,
+  maxRuntimeSeconds,
+  endAt,
+}: {
+  startedAt?: string;
+  deadlineAt?: string;
+  maxRuntimeSeconds?: number;
+  endAt?: string;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  const isLive = !endAt && Boolean(startedAt || deadlineAt);
+
+  useEffect(() => {
+    if (!isLive) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [isLive]);
+
+  const asOf = endAt ? new Date(endAt).getTime() : now;
+  const remaining = deadlineAt
+    ? (new Date(deadlineAt).getTime() - asOf) / 1000
+    : maxRuntimeSeconds || 0;
+  const elapsed = startedAt
+    ? Math.max(0, (asOf - new Date(startedAt).getTime()) / 1000)
+    : 0;
+
+  return (
+    <>
+      <span>
+        已用 <b className="mono">{duration(elapsed)}</b>
+      </span>
+      <span>
+        剩余 <b className="mono">{duration(remaining)}</b>
+      </span>
+    </>
+  );
+}
 
 export default function WorkspaceHeader({
   researchId,

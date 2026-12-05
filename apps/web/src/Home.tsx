@@ -6,6 +6,28 @@ import { api, items, projectId, time, terminal, write } from './api';
 import type { Data } from './api';
 import { Empty, ErrorNotice, Status } from './App';
 
+export function pruneTerminalStops(
+  stops: Record<string, Data>,
+  records: Data[],
+): Record<string, Data> {
+  const keys = Object.keys(stops);
+  if (keys.length === 0) return stops;
+  const projectStatusById = new Map(records.map(p => [projectId(p), p.status]));
+  const next: Record<string, Data> = {};
+  let pruned = false;
+  for (const id of keys) {
+    const entry = stops[id];
+    const ctrlStatus = entry?.state || entry?.status;
+    const projStatus = projectStatusById.get(id);
+    if ((ctrlStatus && terminal(ctrlStatus)) || (projStatus && terminal(projStatus))) {
+      pruned = true;
+      continue;
+    }
+    next[id] = entry;
+  }
+  return pruned ? next : stops;
+}
+
 export default function Home() {
   const navigate = useNavigate();
   const client = useQueryClient();
@@ -21,8 +43,17 @@ export default function Home() {
   const records = items(projects.data);
   const all = records.filter(p => !p.deleted_at);
   const stopIds = Object.keys(stops);
-  const stopProgress = useQuery({queryKey:['list-control',stopIds.join(',')],enabled:stopIds.length>0,queryFn:async()=>Object.fromEntries(await Promise.all(stopIds.map(async id=>[id,await api(`/api/research/${id}/control-status`).catch(()=>({...stops[id],unconfirmed:true}))]))),refetchInterval:1000});
-  useEffect(()=>{if(stopProgress.data)setStops(old=>({...old,...stopProgress.data}));},[stopProgress.data]);
+  const stopProgress = useQuery<Record<string, Data>>({queryKey:['list-control',stopIds.join(',')],enabled:stopIds.length>0,queryFn:async()=>Object.fromEntries(await Promise.all(stopIds.map(async id=>[id,await api(`/api/research/${id}/control-status`).catch(()=>({...stops[id],unconfirmed:true}))]))),refetchInterval:1000});
+  useEffect(() => {
+    if (!stopProgress.data) return;
+    if (Object.values(stopProgress.data).some(entry => terminal(entry?.state || entry?.status || ''))) {
+      void client.invalidateQueries({ queryKey: ['projects'] });
+    }
+    setStops(old => pruneTerminalStops({ ...old, ...stopProgress.data }, records));
+  }, [stopProgress.data, projects.data, client]);
+  useEffect(() => {
+    setStops(old => pruneTerminalStops(old, records));
+  }, [projects.data]);
   const active = all.filter(p => !terminal(p.status));
   const ready = items(providers.data).some(p => p.configured || p.credential_status === 'configured' || p.has_credential);
   const visible = records.filter(p => (filter === 'deleted' ? !!p.deleted_at : !p.deleted_at && (filter === 'all' || (filter === 'active' ? !terminal(p.status) : terminal(p.status)))) && (p.title || p.topic || '').toLowerCase().includes(search.toLowerCase()));
@@ -38,7 +69,7 @@ export default function Home() {
     const id = projectId(p); const removable = ['completed', 'terminated', 'quarantined'].includes(p.status);
     return <div className="record-actions">{p.deleted_at ? <button className="icon-button" title="恢复记录" aria-label={`恢复 ${p.title}`} disabled={!!changing} onClick={() => void changeVisibility(p, false)}><Undo2 size={16}/></button> : <>{!terminal(p.status) ? <button className="icon-button danger-text" title="立即终止（含实验）" aria-label={`立即终止 ${p.title || p.topic}`} onClick={() => void stop(id)}><Square size={14}/></button> : <Link className="icon-button" aria-label="查看研究" to={`/research/${id}`}><ArrowUpRight size={16}/></Link>}<button className="icon-button danger-text" title={removable ? '删除记录' : '请先终止研究，再删除记录'} aria-label={`删除 ${p.title || p.topic}`} disabled={!removable || !!changing} onClick={() => setPendingDelete(p)}><Trash2 size={15}/></button></>}</div>;
   };
-  const stop = async (id: string) => { try { const state=await write(`/api/research/${id}/terminate`, {});setStops(old=>({...old,[id]:state})); void client.invalidateQueries({ queryKey: ['projects'] }); } catch (e) { setError(e); } };
+  const stop = async (id: string) => { try { const state=await write(`/api/research/${id}/terminate`, {});if (!terminal(state?.state || state?.status || '')) setStops(old=>({...old,[id]:state})); void client.invalidateQueries({ queryKey: ['projects'] }); } catch (e) { setError(e); } };
   return <div className="page home-page">
     <div className="page-title"><div><h1>全部研究</h1><p>从一个问题开始，让研究有序向前。</p></div><Link to="/research/new" className="button primary"><Plus size={15}/>新建研究</Link></div>
     <section className="start-panel">
