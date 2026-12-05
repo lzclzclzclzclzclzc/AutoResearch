@@ -1,6 +1,8 @@
 """Durable task retry and project liveness; no model or control calls in transactions."""
 from datetime import datetime, timedelta, timezone
 
+from backend.persistence.kinds import ACTIVE_RUN_KINDS, DocKind, LIVENESS_DOC_KINDS
+
 
 class RuntimeRecoveryStoreMixin:
     def _retry_failed_tasks(self, c, research_id):
@@ -8,7 +10,7 @@ class RuntimeRecoveryStoreMixin:
         from backend.persistence.store import now
         project = self._project(c, research_id)
         self.assert_progress(project)
-        tasks = self._list(c, "task", research_id)
+        tasks = self._list(c, DocKind.TASK, research_id)
         if ((project.get("error") or {}).get("code") == "report_missing"
                 and not any(task["kind"] == "paper" and task["status"] in
                     {"pending", "running", "retry_wait", "waiting_recovery", "failed", "blocked"} for task in tasks)):
@@ -16,11 +18,11 @@ class RuntimeRecoveryStoreMixin:
             # terminal history and give an explicit human retry a fresh thread.
             papers = [task for task in tasks if task["kind"] == "paper"
                 and task["id"] in project["error"].get("task_ids", [])]
-            if papers and not any(report.get("status") == "completed" for report in self._list(c, "report", research_id)):
+            if papers and not any(report.get("status") == "completed" for report in self._list(c, DocKind.REPORT, research_id)):
                 prior = papers[-1]
                 task_id = prior["id"] + ":report-retry"
-                if not self._get(c, "task", task_id):
-                    self._put(c, "task", task_id, {"kind": "paper", "payload": prior["payload"],
+                if not self._get(c, DocKind.TASK, task_id):
+                    self._put(c, DocKind.TASK, task_id, {"kind": "paper", "payload": prior["payload"],
                         "status": "pending", "created_at": now(), "attempt": 0,
                         "control_generation": project["control_generation"], "report_retry_of": prior["id"]}, research_id)
                     self._emit(c, research_id, "task.report_retry", {"task_id": task_id, "prior_task_id": prior["id"]})
@@ -39,7 +41,7 @@ class RuntimeRecoveryStoreMixin:
                 changes["recovery_generation"] = task.get("recovery_generation", 0) + 1
                 self._emit(c, research_id, "task.model_retry", {"task_id": task["id"],
                     "recovery_generation": changes["recovery_generation"]})
-            self._put(c, "task", task["id"], {**task, **changes}, research_id)
+            self._put(c, DocKind.TASK, task["id"], {**task, **changes}, research_id)
 
     def retry_failed_tasks(self, research_id):
         """Human retry refreshes externally blocked or exhausted arbitration scenes."""
@@ -47,7 +49,7 @@ class RuntimeRecoveryStoreMixin:
             return self._retry_failed_tasks(c, research_id)
 
     def effective_boss_task_id(self, task_id):
-        while revision := self.get("boss_reconsideration", task_id):
+        while revision := self.get(DocKind.BOSS_RECONSIDERATION, task_id):
             task_id = revision["replacement_task"]["id"]
         return task_id
 
@@ -56,21 +58,21 @@ class RuntimeRecoveryStoreMixin:
         from backend.persistence.store import now
         from packages.contracts.research import digest
         with self.connect(True) as c:
-            execution = self._get(c, "execution", execution_key)
+            execution = self._get(c, DocKind.EXECUTION, execution_key)
             if execution["status"] == "completed":
                 return execution
             rid = execution["research_id"]
-            result = self._put(c, "execution", execution_key, {**execution, **(fields or {}),
+            result = self._put(c, DocKind.EXECUTION, execution_key, {**execution, **(fields or {}),
                 "status": "completed", "output": output, "completed_at": now()}, rid)
             if session_id:
-                session = self._get(c, "dsh_session", session_id)
+                session = self._get(c, DocKind.DSH_SESSION, session_id)
                 # The locked profile's Organizer session is machine-wide. Keep
                 # its original owner; the execution and event still belong to rid.
                 shared_organizer = (execution.get("agent_id") == session.get("agent_id") == "organizer"
                     and session_id == digest(["machine", "organizer", 1, "1"])[:32]
                     and execution.get("session_id") == session.get("session_id") == "ar-" + session_id)
                 owner = session.get("research_id") if shared_organizer else rid
-                self._put(c, "dsh_session", session_id, {**session, "has_history": True}, owner)
+                self._put(c, DocKind.DSH_SESSION, session_id, {**session, "has_history": True}, owner)
             self._emit(c, rid, "agent.completed", payload, agent_id=execution["agent_id"],
                 execution_id=execution["execution_attempt_id"], task_id=execution["task_id"])
             return result
@@ -78,21 +80,21 @@ class RuntimeRecoveryStoreMixin:
     def retry_task(self, task_id, code, message, *, delay_seconds=1):
         from backend.persistence.store import now
         with self.connect(True) as c:
-            task = self._get(c, "task", task_id)
+            task = self._get(c, DocKind.TASK, task_id)
             if not task or task["status"] in {"completed", "cancelled", "waiting_recovery"}:
                 return task
             project = self._project(c, task["research_id"])
             self.assert_progress(project, task.get("control_generation"))
-            result = self._put(c, "task", task_id, {**task, "status": "retry_wait", "owner": None,
+            result = self._put(c, DocKind.TASK, task_id, {**task, "status": "retry_wait", "owner": None,
                 "error": None, "last_error": task.get("error") or {"code": code, "message": message},
                 "execution_phase": "retry_wait", "infrastructure_retries": task.get("infrastructure_retries", 0) + 1,
                 "retry_not_before": (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds)).isoformat().replace("+00:00", "Z")}, task["research_id"])
             line_id = task.get("payload", {}).get("line_id")
             if line_id:
                 key = f"{task['research_id']}:{line_id}"
-                line = self._get(c, "line", key)
+                line = self._get(c, DocKind.LINE, key)
                 if line and not line.get("finish_requested"):
-                    self._put(c, "line", key, {**line, "phase": "retry_wait", "error": None}, task["research_id"])
+                    self._put(c, DocKind.LINE, key, {**line, "phase": "retry_wait", "error": None}, task["research_id"])
                     self._emit(c, task["research_id"], "line.phase_changed", {"phase": "retry_wait"}, line_id=line_id)
             self._emit(c, task["research_id"], "task.retry_wait", {"task_id": task_id, "code": code,
                 "message": message, "retry_not_before": result["retry_not_before"]}, line_id=line_id)
@@ -113,18 +115,18 @@ class RuntimeRecoveryStoreMixin:
             if project["status"] != "running" and not (project["status"] == "blocked" and (aggregate_block or report_block)):
                 return project
             self.assert_progress(project)
+            placeholders = ",".join("?" for _ in LIVENESS_DOC_KINDS)
             docs = [(row[0], json.loads(row[1])) for row in c.execute(
-                "SELECT kind,data FROM documents WHERE research_id=? "
-                "AND kind IN ('task','line','run','experiment_run','light_cpu','report')",
-                (research_id,),
+                f"SELECT kind,data FROM documents WHERE research_id=? AND kind IN ({placeholders})",
+                (research_id, *LIVENESS_DOC_KINDS),
             )]
-            tasks = [v for k, v in docs if k == "task"]
-            lines = [v for k, v in docs if k == "line"]
-            reports = [v for k, v in docs if k == "report"]
+            tasks = [v for k, v in docs if k == DocKind.TASK]
+            lines = [v for k, v in docs if k == DocKind.LINE]
+            reports = [v for k, v in docs if k == DocKind.REPORT]
             live = (
                 any(t.get("status") in {"pending", "running", "retry_wait"} for t in tasks)
-                or any(k in {"run", "experiment_run"} and v.get("state") in active_run_states for k, v in docs)
-                or any(k == "light_cpu" and v.get("state") in active_light_cpu_states for k, v in docs)
+                or any(k in ACTIVE_RUN_KINDS and v.get("state") in active_run_states for k, v in docs)
+                or any(k == DocKind.LIGHT_CPU and v.get("state") in active_light_cpu_states for k, v in docs)
             )
             report_retry = report_block and any(task.get("kind") == "paper"
                 and task.get("status") in {"pending", "running", "retry_wait"} for task in tasks)

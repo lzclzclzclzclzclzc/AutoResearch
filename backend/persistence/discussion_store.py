@@ -3,23 +3,24 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+from backend.persistence.kinds import DocKind
 from packages.contracts.research import digest
 
 
 class DiscussionStoreMixin:
     def initialize_discussion(self, discussion_id, state):
         with self.connect(True) as c:
-            existing = self._get(c, "discussion_state", discussion_id)
+            existing = self._get(c, DocKind.DISCUSSION_STATE, discussion_id)
             if existing:
                 if existing["research_id"] != state["research_id"]:
                     raise ValueError("Discussion belongs to a different research project")
                 return existing
-            saved = self._put(c, "discussion_state", discussion_id,
+            saved = self._put(c, DocKind.DISCUSSION_STATE, discussion_id,
                 {**deepcopy(state), "revision": 0}, state["research_id"])
             source_id = state.get("context", {}).get("handoff_from_discussion")
-            source = self._get(c, "discussion_handoff", source_id) if source_id else None
+            source = self._get(c, DocKind.DISCUSSION_HANDOFF, source_id) if source_id else None
             if source and source.get("status") == "pending":
-                self._put(c, "discussion_handoff", source_id, {**source,
+                self._put(c, DocKind.DISCUSSION_HANDOFF, source_id, {**source,
                     "status": "delivered", "delivered_to": discussion_id}, state["research_id"])
             return saved
 
@@ -31,15 +32,15 @@ class DiscussionStoreMixin:
         """
         did, rid = previous["discussion_id"], previous["research_id"]
         with self.connect(True) as c:
-            current = self._get(c, "discussion_state", did)
+            current = self._get(c, DocKind.DISCUSSION_STATE, did)
             if current["revision"] != previous["revision"]:
                 return current
-            updated = self._put(c, "discussion_state", did,
+            updated = self._put(c, DocKind.DISCUSSION_STATE, did,
                 {**deepcopy(state), "revision": previous["revision"] + 1}, rid)
             if state.get("mode") == "god":
                 finalization_id = "gfinal-" + digest(did)[:32]
-                if not self._get(c, "discussion_finalization", finalization_id):
-                    self._put(c, "discussion_finalization", finalization_id, {"discussion_id": did,
+                if not self._get(c, DocKind.DISCUSSION_FINALIZATION, finalization_id):
+                    self._put(c, DocKind.DISCUSSION_FINALIZATION, finalization_id, {"discussion_id": did,
                         "status": "pending", "votes": deepcopy(state.get("votes", []))}, rid)
             for message in messages:
                 fields = dict(message)
@@ -51,18 +52,18 @@ class DiscussionStoreMixin:
                     discussion_protocol=2, **fields)
             if state.get("mode") == "ended":
                 finalization_id = state["result"].get("finalization_id")
-                finalization = self._get(c, "discussion_finalization", finalization_id) if finalization_id else None
+                finalization = self._get(c, DocKind.DISCUSSION_FINALIZATION, finalization_id) if finalization_id else None
                 if finalization:
-                    self._put(c, "discussion_finalization", finalization_id, {**finalization,
+                    self._put(c, DocKind.DISCUSSION_FINALIZATION, finalization_id, {**finalization,
                         "status": "completed", "output": {"next_step": state["result"]["next_step"],
                             "final_output": state["result"]["final_output"]}}, rid)
-                self._put(c, "discussion", did, {"protocol_version": 2,
+                self._put(c, DocKind.DISCUSSION, did, {"protocol_version": 2,
                     "members": state["members"], "result": state["result"],
                     "decision_source": state["result"]["decision_source"]}, rid)
                 # The worker's durable stage transition consumes this intent. It remains
                 # available if the process exits between finalization and stage delivery.
-                if not self._get(c, "discussion_handoff", did):
-                    self._put(c, "discussion_handoff", did, {"discussion_id": did,
+                if not self._get(c, DocKind.DISCUSSION_HANDOFF, did):
+                    self._put(c, DocKind.DISCUSSION_HANDOFF, did, {"discussion_id": did,
                         "status": "pending", "next_step": state["result"]["next_step"],
                         "final_output": state["result"]["final_output"],
                         "decision_source": state["result"]["decision_source"]}, rid)

@@ -1,6 +1,8 @@
 """Report-backed project completion, with durable, idempotent Paper admission."""
 import json
 
+from backend.persistence.kinds import ACTIVE_RUN_KINDS, COMPLETION_DOC_KINDS, DocKind
+
 _ACTIVE_TASK_STATUSES = {"pending", "running", "waiting_recovery", "retry_wait"}
 _TERMINAL_RUN_STATES = {
     "completed", "succeeded", "failed", "execution_failed",
@@ -11,25 +13,25 @@ _ACTIVE_ARBITRATION_STATUSES = {"requested", "pending", "running", "retry_wait",
 
 
 def _work_idle(documents):
-    lines = documents.get("line", [])
+    lines = documents.get(DocKind.LINE, [])
     if not lines or not all(line.get("phase") == "completed" for line in lines):
         return False
-    if any(task.get("status") in _ACTIVE_TASK_STATUSES for task in documents.get("task", [])):
+    if any(task.get("status") in _ACTIVE_TASK_STATUSES for task in documents.get(DocKind.TASK, [])):
         return False
-    runs = documents.get("run", []) + documents.get("experiment_run", [])
+    runs = [run for kind in ACTIVE_RUN_KINDS for run in documents.get(kind, [])]
     if any(run.get("state") not in _TERMINAL_RUN_STATES for run in runs):
         return False
-    if any(job.get("state") not in _TERMINAL_LIGHT_CPU_STATES for job in documents.get("light_cpu", [])):
+    if any(job.get("state") not in _TERMINAL_LIGHT_CPU_STATES for job in documents.get(DocKind.LIGHT_CPU, [])):
         return False
-    if any(item.get("status") == "pending" for item in documents.get("outbox", [])):
+    if any(item.get("status") == "pending" for item in documents.get(DocKind.OUTBOX, [])):
         return False
-    if any(req.get("status") in _ACTIVE_ARBITRATION_STATUSES for req in documents.get("arbitration_request", [])):
+    if any(req.get("status") in _ACTIVE_ARBITRATION_STATUSES for req in documents.get(DocKind.ARBITRATION_REQUEST, [])):
         return False
     return True
 
 
 def _has_published_report(documents):
-    return any(report.get("status") == "completed" for report in documents.get("report", []))
+    return any(report.get("status") == "completed" for report in documents.get(DocKind.REPORT, []))
 
 
 def _control_completion_durable(status, generation):
@@ -45,10 +47,10 @@ class ProjectCompletionStoreMixin:
     def _completion_context(self, connection, research_id):
         project = self._project(connection, research_id)
         documents = {}
+        placeholders = ",".join("?" for _ in COMPLETION_DOC_KINDS)
         for row in connection.execute(
-                "SELECT kind,data FROM documents WHERE research_id=? "
-                "AND kind IN ('line','task','report','run','experiment_run',"
-                "'light_cpu','outbox','arbitration_request')", (research_id,)):
+                f"SELECT kind,data FROM documents WHERE research_id=? AND kind IN ({placeholders})",
+                (research_id, *COMPLETION_DOC_KINDS)):
             documents.setdefault(row[0], []).append(json.loads(row[1]))
         idle = project["status"] == "running" and _work_idle(documents)
         return project, documents, idle
@@ -110,9 +112,9 @@ class ProjectCompletionStoreMixin:
                 self.assert_progress(project, generation)
             except StoreError:
                 return {"status": "not_ready"}
-            if any(report.get("status") == "completed" for report in documents.get("report", [])):
+            if any(report.get("status") == "completed" for report in documents.get(DocKind.REPORT, [])):
                 return {"status": "not_ready"}
-            papers = [task for task in documents.get("task", []) if task["kind"] == "paper"]
+            papers = [task for task in documents.get(DocKind.TASK, []) if task["kind"] == "paper"]
             if papers:
                 error = {"code": "report_missing",
                     "message": "Paper 任务未成功发布报告，请恢复报告任务后完成研究",
@@ -134,8 +136,8 @@ class ProjectCompletionStoreMixin:
                 candidate = {"generation": generation, "created_at": now(),
                     "snapshot_id": f"{research_id}:completion:{generation}:report",
                     "snapshot": {"source": "automatic_project_completion",
-                        "submissions": records("submission"), "verifications": records("verification"),
-                        "cycle_history": records("cycle"), "lines": documents["line"],
+                        "submissions": records(DocKind.SUBMISSION), "verifications": records(DocKind.VERIFICATION),
+                        "cycle_history": records(DocKind.CYCLE), "lines": documents[DocKind.LINE],
                         "notice": "全部研究线已结束；系统补建综合报告。仅提交包和验证记录代表已提交成果。"}}
                 operation = self._stage(connection, research_id, "completion_report", key, candidate)
         return self._materialize_completion_report(operation, candidate, control)
@@ -166,7 +168,7 @@ class ProjectCompletionStoreMixin:
 
     def _materialize_completion_report(self, operation, candidate, control):
         from backend.persistence.reporting import report_artifacts
-        from backend.persistence.store import StoreError, canonical
+        from backend.persistence.store import StoreError, canonical, now
 
         if operation["status"] == "applied":
             return json.loads(operation["result"])
@@ -186,8 +188,9 @@ class ProjectCompletionStoreMixin:
             project, documents, idle = self._completion_context(connection, research_id)
             def settle(status):
                 result = {"status": status}
-                connection.execute("UPDATE business_operations SET status='applied',receipt=?,result=? WHERE id=?",
-                    (canonical(receipt), canonical(result), operation["id"]))
+                connection.execute(
+                    "UPDATE business_operations SET status='applied',receipt=?,result=?,updated_at=? WHERE id=?",
+                    (canonical(receipt), canonical(result), now(), operation["id"]))
                 return result
             try:
                 self.assert_progress(project, generation)
@@ -197,24 +200,25 @@ class ProjectCompletionStoreMixin:
             # report may have won the race. No model work is admitted in that case.
             if not allowed or project["status"] != "running":
                 return {"status": "not_ready"}
-            if any(report.get("status") == "completed" for report in documents.get("report", [])) or any(
-                    task["kind"] == "paper" for task in documents.get("task", [])):
+            if any(report.get("status") == "completed" for report in documents.get(DocKind.REPORT, [])) or any(
+                    task["kind"] == "paper" for task in documents.get(DocKind.TASK, [])):
                 return settle("superseded")
             if not idle:
                 return {"status": "not_ready"}
             snapshot_id, frozen = candidate["snapshot_id"], candidate["snapshot"]
-            artifacts = report_artifacts(frozen, lambda identity: self._get(connection, "artifact", identity), research_id)
+            artifacts = report_artifacts(frozen, lambda identity: self._get(connection, DocKind.ARTIFACT, identity), research_id)
             evidence_ids = [item["id"] for kind in ("submissions", "verifications") for item in frozen[kind]]
-            self._put(connection, "report_snapshot", snapshot_id, {"snapshot": frozen,
+            self._put(connection, DocKind.REPORT_SNAPSHOT, snapshot_id, {"snapshot": frozen,
                 "evidence_ids": evidence_ids + [artifact["artifact_id"] for artifact in artifacts],
                 "artifacts": artifacts}, research_id)
-            self._put(connection, "task", snapshot_id, {"kind": "paper", "status": "pending",
+            self._put(connection, DocKind.TASK, snapshot_id, {"kind": "paper", "status": "pending",
                 "payload": {"snapshot_id": snapshot_id}, "created_at": candidate["created_at"],
                 "attempt": 0, "control_generation": generation,
                 "completion_operation_id": operation["id"]}, research_id)
             result = {"status": "report_pending", "task_id": snapshot_id}
-            connection.execute("UPDATE business_operations SET status='applied',receipt=?,result=? WHERE id=?",
-                (canonical(receipt), canonical(result), operation["id"]))
+            connection.execute(
+                "UPDATE business_operations SET status='applied',receipt=?,result=?,updated_at=? WHERE id=?",
+                (canonical(receipt), canonical(result), now(), operation["id"]))
             self._emit(connection, research_id, "report.requested",
                 {"task_id": snapshot_id, "snapshot_id": snapshot_id, "reason": "project_completion"})
             return result

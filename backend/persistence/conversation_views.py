@@ -5,6 +5,8 @@ import re
 import json
 from datetime import datetime, timedelta, timezone
 
+from backend.persistence.kinds import DocKind
+
 
 ROLE_LABELS = {"exploration": "探索组", "critic": "评审组", "implementation": "实施",
     "verify": "验证", "boss": "Boss", "organizer": "Organizer", "paper": "Paper",
@@ -131,8 +133,8 @@ def conversation_list(store, research_id, *, identity=None, kind=None, line_id=N
     adds only participants in messages already visible at the requested cursor.
     """
     project = store.project(research_id)
-    raw_items = store.list("conversation", research_id)
-    raw_executions = store.list("execution", research_id) + store.list("agent_execution", research_id)
+    raw_items = store.list(DocKind.CONVERSATION, research_id)
+    raw_executions = store.list(DocKind.EXECUTION, research_id)
     with store.connect() as c:
         c.execute("BEGIN")
         maximum = c.execute("SELECT COALESCE(MAX(seq),0) FROM events WHERE research_id=?", (research_id,)).fetchone()[0]
@@ -191,8 +193,8 @@ def conversation_list(store, research_id, *, identity=None, kind=None, line_id=N
             execution.update(status=ended["type"].split(".")[1] if ended else "running",
                 execution_attempt_id=started["execution_id"], started_at=started["occurred_at"])
         executions.append(execution)
-    tasks = store.list("task", research_id) if at_seq is None else []
-    worker = store.get("system", "worker") if at_seq is None else None
+    tasks = store.list(DocKind.TASK, research_id) if at_seq is None else []
+    worker = store.get(DocKind.SYSTEM, "worker") if at_seq is None else None
     worker_live = worker and worker.get("status") == "running" and _time(worker.get("heartbeat_at")) > datetime.now(timezone.utc).timestamp() - 30
     views = []
     for raw in raw_items:
@@ -235,7 +237,7 @@ def conversation_list(store, research_id, *, identity=None, kind=None, line_id=N
                 _involves({"id": execution.get("agent_id") or ""}, identity) for execution in related)
         else:
             active = any(execution.get("status") in {"registered", "running"} for execution in related)
-        state = store.get("discussion_state", cid) if at_seq is None else None
+        state = store.get(DocKind.DISCUSSION_STATE, cid) if at_seq is None else None
         task_id = metadata.get("task_id") or cid
         task = next((task for task in tasks if task_id == task["id"] or task_id.startswith(task["id"] + ":")), None)
         if state and state.get("mode") != "ended" and task and task.get("status") == "running" and worker_live and task.get("owner") == worker.get("owner"):

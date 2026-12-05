@@ -6,9 +6,10 @@ import re
 from urllib.parse import unquote
 
 from backend.persistence.event_views import tool_notification
+from backend.persistence.kinds import DocKind, EXPORT_ALL_KINDS
 
 
-ALL_DOCUMENTS = ("submission", "spec", "verification", "boss_decision", "report", "memory_node", "memory_version")
+ALL_DOCUMENTS = EXPORT_ALL_KINDS
 PROJECT_METADATA = ("id", "research_id", "title", "mode", "created_at", "started_at", "completed_at")
 
 
@@ -36,20 +37,20 @@ def export_records(store, research_id, kind, snapshot):
     }
     records = {"snapshot.json": selected_snapshot}
     if kind == "report":
-        reports = store.list("report", research_id)
+        reports = store.list(DocKind.REPORT, research_id)
         report_ids = {report["id"] for report in reports}
         records["report.json"] = reports
         selected_snapshot["reports"] = [report for report in snapshot["reports"] if report["id"] in report_ids]
         events = [event for event in events if event["type"] == "report.completed"
             and event.get("payload", {}).get("report_id") in report_ids]
     elif kind == "submissions":
-        submissions = store.list("submission", research_id)
+        submissions = store.list(DocKind.SUBMISSION, research_id)
         submission_ids = {submission["id"] for submission in submissions}
         spec_ids = {submission.get("spec_id") for submission in submissions}
         run_ids = {run_id for submission in submissions for run_id in submission.get("run_ids", [])}
-        specs = {spec["id"]: spec for name in ("experiment_spec", "spec")
+        specs = {spec["id"]: spec for name in (DocKind.EXPERIMENT_SPEC, DocKind.SPEC)
             for spec in store.list(name, research_id) if spec["id"] in spec_ids}
-        verifications = [report for report in store.list("verification", research_id)
+        verifications = [report for report in store.list(DocKind.VERIFICATION, research_id)
             if report.get("submission_version_id") in submission_ids]
         records.update({"submission.json": submissions, "spec.json": list(specs.values()),
             "verification.json": verifications})
@@ -60,7 +61,7 @@ def export_records(store, research_id, kind, snapshot):
         })
         events = [event for event in events if _submission_event(event, submission_ids, run_ids)]
     elif kind == "conversations":
-        conversations = store.list("conversation", research_id)
+        conversations = store.list(DocKind.CONVERSATION, research_id)
         conversation_ids = {conversation["conversation_id"] for conversation in conversations}
         message_ids = {message["message_id"] for message in messages}
         records["conversations.json"] = messages
@@ -98,7 +99,7 @@ def export_artifacts(store, research_id, kind, public_records):
     Never follow an attachment into another export archive: it could contain
     categories omitted from this request. Attachment bytes remain unchanged.
     """
-    available = {artifact["artifact_id"]: artifact for artifact in store.list("artifact", research_id)
+    available = {artifact["artifact_id"]: artifact for artifact in store.list(DocKind.ARTIFACT, research_id)
         if artifact.get("purpose") != "export"}
     if kind == "all":
         return list(available.values())

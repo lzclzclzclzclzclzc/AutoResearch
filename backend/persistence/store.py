@@ -15,6 +15,7 @@ from backend.persistence.completion import ProjectCompletionStoreMixin
 from backend.persistence.discussion_store import DiscussionStoreMixin
 from backend.persistence.idempotency import IdempotencyStoreMixin
 from backend.persistence.event_views import ACTIVITY_FILTER, message_search_text, project_tool_calls
+from backend.persistence.kinds import DocKind, IMMUTABLE_KINDS, SPEC_KINDS
 from backend.persistence.primitives import (
     DEFAULT_TEAM,
     TERMINAL,
@@ -35,6 +36,7 @@ from backend.persistence.repositories import (
 )
 from backend.persistence.resilience import is_storage_busy
 from backend.persistence.runtime_recovery import RuntimeRecoveryStoreMixin
+from backend.persistence.schema import ensure_wal, init_schema
 from packages.prompts.roles import VERSION as PROMPT_VERSION
 
 _writer_locks = {}
@@ -63,66 +65,14 @@ class Store(
         with _writer_locks_guard:
             self._write_lock = _writer_locks.setdefault(os.path.normcase(str(self.path)), threading.RLock())
         with self.connect() as c:
-            c.executescript(
-                """
-            PRAGMA journal_mode=WAL;
-            CREATE TABLE IF NOT EXISTS research_projects (
-                id TEXT PRIMARY KEY, client_request_id TEXT UNIQUE NOT NULL,
-                status TEXT NOT NULL, version INTEGER NOT NULL, data TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS documents (
-                kind TEXT NOT NULL, id TEXT NOT NULL, research_id TEXT,
-                version INTEGER NOT NULL DEFAULT 1, data TEXT NOT NULL,
-                PRIMARY KEY(kind,id), FOREIGN KEY(research_id) REFERENCES research_projects(id));
-            CREATE INDEX IF NOT EXISTS idx_docs_project ON documents(kind,research_id);
-            CREATE INDEX IF NOT EXISTS idx_docs_status ON documents(kind,json_extract(data,'$.status'),research_id);
-            CREATE TABLE IF NOT EXISTS events (
-                research_id TEXT NOT NULL, seq INTEGER NOT NULL, event_id TEXT UNIQUE NOT NULL,
-                data TEXT NOT NULL, PRIMARY KEY(research_id,seq),
-                FOREIGN KEY(research_id) REFERENCES research_projects(id));
-            CREATE TABLE IF NOT EXISTS messages (
-                cursor INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT UNIQUE NOT NULL,
-                research_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
-                source_system TEXT NOT NULL, source_event_id TEXT NOT NULL, data TEXT NOT NULL,
-                UNIQUE(source_system,source_event_id), FOREIGN KEY(research_id) REFERENCES research_projects(id));
-            CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id,cursor);
-            CREATE INDEX IF NOT EXISTS idx_messages_project ON messages(research_id,cursor);
-            CREATE INDEX IF NOT EXISTS idx_messages_edge ON messages(research_id,json_extract(data,'$.edge_id'),cursor);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_message_stream_source ON messages(
-                COALESCE(json_extract(data,'$.stream_source_system'),json_extract(data,'$.source_system')),
-                json_extract(data,'$.stream_source_event_id')) WHERE json_extract(data,'$.streaming_message')=1;
-            CREATE TABLE IF NOT EXISTS message_stream_chunks (
-                message_id TEXT NOT NULL, content_version INTEGER NOT NULL, chunk_id TEXT NOT NULL,
-                content_hash TEXT NOT NULL, event_seq INTEGER,
-                PRIMARY KEY(message_id,content_version,chunk_id),
-                FOREIGN KEY(message_id) REFERENCES messages(message_id));
-            CREATE INDEX IF NOT EXISTS idx_events_message ON events(research_id,json_extract(data,'$.payload.message_id'),seq);
-            CREATE TABLE IF NOT EXISTS business_operations (
-                id TEXT PRIMARY KEY, research_id TEXT NOT NULL, kind TEXT NOT NULL,
-                unique_key TEXT UNIQUE NOT NULL, content_hash TEXT NOT NULL,
-                payload TEXT NOT NULL, status TEXT NOT NULL, receipt TEXT, result TEXT,
-                FOREIGN KEY(research_id) REFERENCES research_projects(id));
-            CREATE TABLE IF NOT EXISTS stop_sync (
-                research_id TEXT NOT NULL, stop_id TEXT NOT NULL, PRIMARY KEY(research_id,stop_id));
-            CREATE TABLE IF NOT EXISTS idempotency (
-                scope TEXT NOT NULL, request_id TEXT NOT NULL, request_hash TEXT NOT NULL,
-                result TEXT NOT NULL, PRIMARY KEY(scope,request_id));
-            """
-            )
-            c.execute("CREATE INDEX IF NOT EXISTS idx_events_type ON events(research_id,json_extract(data,'$.type'),seq)")
-            c.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_arbitration_request_key ON documents(json_extract(data,'$.request_key')) "
-                "WHERE kind='arbitration_request' AND json_extract(data,'$.request_key') IS NOT NULL"
-            )
-            c.execute(
-                "CREATE INDEX IF NOT EXISTS idx_arbitration_scope ON documents(research_id,json_extract(data,'$.scope_id'),json_extract(data,'$.status')) "
-                "WHERE kind='arbitration_request'"
-            )
-            c.execute(f"CREATE INDEX IF NOT EXISTS idx_events_activity ON events(research_id,seq) WHERE {ACTIVITY_FILTER}")
-        if not self.get("settings", "team"):
-            self.put("settings", "team", {**DEFAULT_TEAM, "version": 1})
-        if not self.get("provider", "deepseek-default"):
+            ensure_wal(c)
+        with self.connect(True) as c:
+            init_schema(c)
+        if not self.get(DocKind.SETTINGS, "team"):
+            self.put(DocKind.SETTINGS, "team", {**DEFAULT_TEAM, "version": 1})
+        if not self.get(DocKind.PROVIDER, "deepseek-default"):
             self.put(
-                "provider",
+                DocKind.PROVIDER,
                 "deepseek-default",
                 {
                     "id": "deepseek-default",
@@ -178,19 +128,8 @@ class Store(
         existing = self._get(c, kind, object_id)
         if existing and research_id and existing.get("research_id") not in {None, research_id}:
             raise StoreError("cross_project_reference", "记录不属于当前研究", 403)
-        if existing and kind in {
-            "submission",
-            "spec",
-            "experiment_spec",
-            "memory_version",
-            "verification",
-            "report_snapshot",
-            "arbitration_snapshot",
-            "arbitration_decision",
-            "arbitration_effect",
-            "discussion_finalization_snapshot",
-        }:
-            ignore = {"id", "research_id"} if kind in {"spec", "experiment_spec"} else {"version", "id", "research_id"}
+        if existing and kind in IMMUTABLE_KINDS:
+            ignore = {"id", "research_id"} if kind in SPEC_KINDS else {"version", "id", "research_id"}
             original = {k: v for k, v in existing.items() if k not in ignore}
             supplied = {k: v for k, v in data.items() if k not in ignore}
             if original != supplied:
@@ -212,7 +151,7 @@ class Store(
         with self.connect(True) as c:
             existed = self._get(c, kind, object_id)
             result = self._put(c, kind, object_id, data, research_id)
-            if not existed and research_id and kind == "submission":
+            if not existed and research_id and kind == DocKind.SUBMISSION:
                 self._emit(
                     c,
                     research_id,
@@ -290,7 +229,10 @@ class Store(
 __all__ = [
     "ACTIVITY_FILTER",
     "DEFAULT_TEAM",
+    "DocKind",
+    "IMMUTABLE_KINDS",
     "PROMPT_VERSION",
+    "SPEC_KINDS",
     "Store",
     "StoreError",
     "TERMINAL",

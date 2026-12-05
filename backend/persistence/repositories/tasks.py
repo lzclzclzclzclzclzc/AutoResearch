@@ -89,9 +89,11 @@ class TaskRepositoryMixin:
             "status": "pending_control_confirmation",
             "receipt": None,
             "result": None,
+            "updated_at": now(),
         }
         c.execute(
-            "INSERT INTO business_operations VALUES(:id,:research_id,:kind,:unique_key,:content_hash,:payload,:status,:receipt,:result)",
+            "INSERT INTO business_operations(id,research_id,kind,unique_key,content_hash,payload,status,receipt,result,updated_at) "
+            "VALUES(:id,:research_id,:kind,:unique_key,:content_hash,:payload,:status,:receipt,:result,:updated_at)",
             operation,
         )
         return operation
@@ -124,8 +126,8 @@ class TaskRepositoryMixin:
             cycle = self._get(c, "cycle", payload["cycle_id"])
             if cycle is None or cycle.get("completed_verify_rounds", 0) != payload["base_round"]:
                 c.execute(
-                    "UPDATE business_operations SET status='recovery_conflict',receipt=? WHERE id=?",
-                    (canonical(receipt), operation["id"]),
+                    "UPDATE business_operations SET status='recovery_conflict',receipt=?,updated_at=? WHERE id=?",
+                    (canonical(receipt), now(), operation["id"]),
                 )
                 result["conflicts"].append(operation["id"])
                 return
@@ -186,8 +188,8 @@ class TaskRepositoryMixin:
         elif kind == "memory":
             if project.get("memory_version", 0) != payload["base_memory_version"]:
                 c.execute(
-                    "UPDATE business_operations SET status='recovery_conflict',receipt=? WHERE id=?",
-                    (canonical(receipt), operation["id"]),
+                    "UPDATE business_operations SET status='recovery_conflict',receipt=?,updated_at=? WHERE id=?",
+                    (canonical(receipt), now(), operation["id"]),
                 )
                 result["conflicts"].append(operation["id"])
                 return
@@ -218,8 +220,8 @@ class TaskRepositoryMixin:
             )
         if projection is not None:
             c.execute(
-                "UPDATE business_operations SET status='applied',receipt=?,result=? WHERE id=?",
-                (canonical(receipt), canonical(projection), operation["id"]),
+                "UPDATE business_operations SET status='applied',receipt=?,result=?,updated_at=? WHERE id=?",
+                (canonical(receipt), canonical(projection), now(), operation["id"]),
             )
             result["applied"].append(operation["id"])
         else:
@@ -275,8 +277,8 @@ class TaskRepositoryMixin:
                         raise
                     with self.connect(True) as c:
                         c.execute(
-                            "UPDATE business_operations SET status='recovery_conflict',receipt=? WHERE id=?",
-                            (canonical(receipt), operation["id"]),
+                            "UPDATE business_operations SET status='recovery_conflict',receipt=?,updated_at=? WHERE id=?",
+                            (canonical(receipt), now(), operation["id"]),
                         )
                     result["conflicts"].append(operation["id"])
                 continue
@@ -384,8 +386,8 @@ class TaskRepositoryMixin:
             report_id = new_id("verification")
             self._put(c, "verification", report_id, {**report, **result, "receipt": receipt}, research_id)
             c.execute(
-                "UPDATE business_operations SET status='applied',receipt=?,result=? WHERE id=?",
-                (canonical(receipt), canonical(result), operation["id"]),
+                "UPDATE business_operations SET status='applied',receipt=?,result=?,updated_at=? WHERE id=?",
+                (canonical(receipt), canonical(result), now(), operation["id"]),
             )
             self._emit(c, research_id, "verification.completed", result, line_id=cycle.get("line_id"), cycle_id=cycle_id)
             recipients = (
@@ -424,8 +426,8 @@ class TaskRepositoryMixin:
                 research_id,
             )
             c.execute(
-                "UPDATE business_operations SET status='applied',receipt=?,result=? WHERE id=?",
-                (canonical(receipt), canonical(result), op["id"]),
+                "UPDATE business_operations SET status='applied',receipt=?,result=?,updated_at=? WHERE id=?",
+                (canonical(receipt), canonical(result), now(), op["id"]),
             )
             self._emit(c, research_id, "boss.decision_created", result)
             return result
@@ -686,8 +688,8 @@ class TaskRepositoryMixin:
                 research_id,
             )
             c.execute(
-                "UPDATE business_operations SET status='applied',receipt=?,result=? WHERE id=?",
-                (canonical(receipt), canonical(result), operation["id"]),
+                "UPDATE business_operations SET status='applied',receipt=?,result=?,updated_at=? WHERE id=?",
+                (canonical(receipt), canonical(result), now(), operation["id"]),
             )
             self._emit(
                 c,

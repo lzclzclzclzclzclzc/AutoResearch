@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+from backend.persistence.kinds import DocKind, RECOVERY_CANCEL_KINDS
 from packages.contracts.research import ArbitrationRequest, GodDecision, digest
 
 
@@ -49,7 +50,7 @@ class ArbitrationStoreMixin:
         return marker
 
     def _arbitration(self, c, arbitration_id):
-        request = self._get(c, "arbitration_request", arbitration_id)
+        request = self._get(c, DocKind.ARBITRATION_REQUEST, arbitration_id)
         if not request:
             raise _error("arbitration_not_found", "仲裁请求不存在")
         return request
@@ -75,14 +76,14 @@ class ArbitrationStoreMixin:
         validation = {"decided": "accepted", "applied": "applied", "retry_wait": "rejected", "exhausted": "rejected"}.get(status)
         if validation:
             self._annotate_god_messages(c, value, validation, diagnostic)
-        return self._put(c, "arbitration_request", value["arbitration_id"], value, value["research_id"])
+        return self._put(c, DocKind.ARBITRATION_REQUEST, value["arbitration_id"], value, value["research_id"])
 
     def _annotate_god_messages(self, c, request, validation, diagnostic):
         """Generation completion is not decision acceptance; keep cursor history."""
         import json
         from backend.persistence.store import canonical
         aid, rid, attempt = request["arbitration_id"], request["research_id"], request.get("attempt", 1)
-        execution = self._get(c, "execution", digest([rid, "god/" + aid, aid + ":judge", f"judge:{attempt}"])) or {}
+        execution = self._get(c, DocKind.EXECUTION, digest([rid, "god/" + aid, aid + ":judge", f"judge:{attempt}"])) or {}
         execution_id = execution.get("execution_attempt_id", "")
         rows = c.execute("SELECT data FROM messages WHERE research_id=? AND conversation_id=? "
             "AND (source_event_id=? OR json_extract(data,'$.execution_id')=?)",
@@ -100,11 +101,11 @@ class ArbitrationStoreMixin:
 
     def _assert_arbitration_scope(self, c, request):
         """Scope checks share the effect transaction, closing check/apply races."""
-        scope = self._get(c, "arbitration_scope", digest([request["research_id"], request["scope_kind"], request["scope_id"]]))
+        scope = self._get(c, DocKind.ARBITRATION_SCOPE, digest([request["research_id"], request["scope_kind"], request["scope_id"]]))
         if scope and scope.get("scope_revision") != request["scope_revision"]:
             raise _error("arbitration_stale", "仲裁对应的业务范围已经修订")
         if request.get("line_id"):
-            line = self._get(c, "line", f"{request['research_id']}:{request['line_id']}")
+            line = self._get(c, DocKind.LINE, f"{request['research_id']}:{request['line_id']}")
             if not line or line.get("finish_requested"):
                 raise _error("arbitration_scope_closed", "仲裁对应的研究方向已经结束")
             if line.get("direction_epoch") != request.get("direction_epoch"):
@@ -121,8 +122,9 @@ class ArbitrationStoreMixin:
         semantic_key = digest({k: contract[k] for k in ("research_id", "source_task_id", "scope_kind", "scope_id",
             "scope_revision", "reason_code", "failure_fingerprint", "snapshot_hash", "policy_version")})
         with self.connect(True) as c:
-            existing = c.execute("SELECT id FROM documents WHERE kind='arbitration_request' AND json_extract(data,'$.request_key')=?",
-                                 (semantic_key,)).fetchone()
+            existing = c.execute(
+                f"SELECT id FROM documents WHERE kind='{DocKind.ARBITRATION_REQUEST}' AND json_extract(data,'$.request_key')=?",
+                (semantic_key,)).fetchone()
             if existing:
                 return self._arbitration(c, existing["id"])
             project = self._project(c, contract["research_id"])
@@ -130,22 +132,22 @@ class ArbitrationStoreMixin:
             if project["status"] in {"paused", "pausing", "blocked"}:
                 raise _error("research_paused", "研究已暂停，暂不发起新仲裁")
             identity = contract["arbitration_id"]
-            if self._get(c, "arbitration_request", identity):
+            if self._get(c, DocKind.ARBITRATION_REQUEST, identity):
                 raise _error("idempotency_conflict", "仲裁身份已用于另一现场")
             frozen = {"sections": sections, "snapshot_hash": snapshot_hash,
                       "arbitration_id": identity, "created_at": contract["created_at"]}
-            self._put(c, "arbitration_snapshot", contract["snapshot_id"], frozen, contract["research_id"])
+            self._put(c, DocKind.ARBITRATION_SNAPSHOT, contract["snapshot_id"], frozen, contract["research_id"])
             chain_id = contract["recovery_chain_id"]
-            chain = self._get(c, "recovery_chain", chain_id)
+            chain = self._get(c, DocKind.RECOVERY_CHAIN, chain_id)
             if chain is None:
-                chain = self._put(c, "recovery_chain", chain_id, {"source_task_id": contract["source_task_id"],
+                chain = self._put(c, DocKind.RECOVERY_CHAIN, chain_id, {"source_task_id": contract["source_task_id"],
                     "scope_id": contract["scope_id"], "resume_point": contract["resume_point"],
                     "rounds": 0, "max_rounds": 3, "status": "recovering", "request_ids": [], "created_at": _now()}, contract["research_id"])
             if chain["research_id"] != contract["research_id"] or chain.get("status") in {"fulfilled", "cancelled"}:
                 raise _error("recovery_chain_closed", "不能向已结束或其他研究的恢复链添加请求")
             if chain["rounds"] >= chain.get("max_rounds", 3):
                 raise _error("arbitration_exhausted", "同一恢复链的三轮自动仲裁已耗尽")
-            self._put(c, "recovery_chain", chain_id, {**chain, "rounds": chain["rounds"] + 1,
+            self._put(c, DocKind.RECOVERY_CHAIN, chain_id, {**chain, "rounds": chain["rounds"] + 1,
                 "request_ids": [*chain.get("request_ids", []), identity], "status": "recovering"}, contract["research_id"])
             value = {**supplied, **contract, "request_key": semantic_key, "status": "requested", "owner": None,
                      "lease_epoch": 0, "lease_expires_at": None, "attempt": 0, "generation_attempts": 0,
@@ -203,7 +205,7 @@ class ArbitrationStoreMixin:
             if status == request["status"]:
                 if status in FINAL:
                     return request
-                return self._put(c, "arbitration_request", arbitration_id, {**request, **changes}, request["research_id"])
+                return self._put(c, DocKind.ARBITRATION_REQUEST, arbitration_id, {**request, **changes}, request["research_id"])
             if status not in TRANSITIONS.get(request["status"], set()):
                 raise _error("invalid_arbitration_transition", f"非法仲裁状态变化：{request['status']} → {status}")
             return self._arbitration_event(c, request, status, **changes)
@@ -239,7 +241,7 @@ class ArbitrationStoreMixin:
             if datetime.now(timezone.utc) >= _time(request["judge_deadline_at"]) and not recovered_matches:
                 return self._arbitration_event(c, request, "exhausted", reason="God 判决到达时已过期", late_response=checked)
             decision_id = arbitration_id + ":decision"
-            self._put(c, "arbitration_decision", decision_id, {"arbitration_id": arbitration_id,
+            self._put(c, DocKind.ARBITRATION_DECISION, decision_id, {"arbitration_id": arbitration_id,
                 "decision": checked, "decision_hash": decision_hash, "created_at": _now(),
                 "lease_epoch": request["lease_epoch"], "validation": {"valid": True}, **metadata}, request["research_id"])
             return self._arbitration_event(c, request, "decided", decision_id=decision_id, decision_hash=decision_hash)
@@ -249,7 +251,7 @@ class ArbitrationStoreMixin:
         with self.connect(True) as c:
             request = self._arbitration(c, arbitration_id)
             key = digest([arbitration_id, request.get("decision_hash"), effect_kind])
-            existing = self._get(c, "arbitration_effect", key)
+            existing = self._get(c, DocKind.ARBITRATION_EFFECT, key)
             if existing:
                 if digest(existing["payload"]) != digest(payload):
                     raise _error("idempotency_conflict", "同一仲裁恢复标记不能应用不同载荷")
@@ -266,7 +268,7 @@ class ArbitrationStoreMixin:
             if expected_scope_revision is not None and request["scope_revision"] != expected_scope_revision:
                 raise _error("arbitration_stale", "仲裁对应的业务范围已经修订")
             self._arbitration_event(c, request, "applying")
-            effect = self._put(c, "arbitration_effect", key, {"arbitration_id": arbitration_id,
+            effect = self._put(c, DocKind.ARBITRATION_EFFECT, key, {"arbitration_id": arbitration_id,
                 "decision_hash": request["decision_hash"], "effect_kind": effect_kind,
                 "payload": payload, "applied_at": _now(), "resume_point": request["resume_point"],
                 "scope_revision": request["scope_revision"]}, request["research_id"])
@@ -275,24 +277,24 @@ class ArbitrationStoreMixin:
 
     def create_recovery_chain(self, research_id, chain_id, source_task_id, scope_id, resume_point):
         with self.connect(True) as c:
-            existing = self._get(c, "recovery_chain", chain_id)
+            existing = self._get(c, DocKind.RECOVERY_CHAIN, chain_id)
             if existing:
                 if existing["research_id"] != research_id:
                     raise _error("cross_project_reference", "恢复链不属于当前研究")
                 return existing
-            return self._put(c, "recovery_chain", chain_id, {"source_task_id": source_task_id,
+            return self._put(c, DocKind.RECOVERY_CHAIN, chain_id, {"source_task_id": source_task_id,
                 "scope_id": scope_id, "resume_point": resume_point, "rounds": 0, "max_rounds": 3,
                 "status": "recovering", "request_ids": [], "created_at": _now()}, research_id)
 
     def close_recovery_chain(self, chain_id, status="fulfilled", **changes):
         if status not in {"fulfilled", "failed", "cancelled", "waiting_children", "validating", "recovering"}:
             raise _error("invalid_recovery_status", "恢复链状态不合法")
-        return self.patch("recovery_chain", chain_id, status=status, **changes)
+        return self.patch(DocKind.RECOVERY_CHAIN, chain_id, status=status, **changes)
 
     def suspend_recovery_task(self, task_id, resume_token, *, arbitration_id, graph_thread_id,
                               waiting_node, recovery_chain_id):
         with self.connect(True) as c:
-            task = self._get(c, "task", task_id)
+            task = self._get(c, DocKind.TASK, task_id)
             if not task:
                 raise _error("task_not_found", "父任务不存在")
             self.assert_progress(self._project(c, task["research_id"]), task.get("control_generation"))
@@ -302,7 +304,7 @@ class ArbitrationStoreMixin:
                 return task
             if task["status"] != "running":
                 raise _error("invalid_task_transition", "仅正在执行的父任务可以挂起")
-            result = self._put(c, "task", task_id, {**task, "status": "waiting_recovery",
+            result = self._put(c, DocKind.TASK, task_id, {**task, "status": "waiting_recovery",
                 "execution_phase": "waiting_subtasks", "resume_token": resume_token,
                 "arbitration_id": arbitration_id, "graph_thread_id": graph_thread_id,
                 "waiting_node": waiting_node, "recovery_chain_id": recovery_chain_id}, task["research_id"])
@@ -313,43 +315,43 @@ class ArbitrationStoreMixin:
     def enqueue_recovery_resume(self, root_task_id, resume_token, outcome):
         """Domain validators call this only after all required children pass acceptance."""
         with self.connect(True) as c:
-            task = self._get(c, "task", root_task_id)
+            task = self._get(c, DocKind.TASK, root_task_id)
             if not task:
                 raise _error("task_not_found", "父任务不存在")
             self.assert_progress(self._project(c, task["research_id"]), task.get("control_generation"))
             if task.get("resume_token") != resume_token or task["status"] != "waiting_recovery":
                 raise _error("recovery_token_conflict", "等待节点或恢复令牌已失效")
             key = digest([root_task_id, resume_token])
-            existing = self._get(c, "recovery_outbox", key)
+            existing = self._get(c, DocKind.RECOVERY_OUTBOX, key)
             if existing:
                 if digest(existing["outcome"]) != digest(outcome):
                     raise _error("idempotency_conflict", "同一恢复令牌不能提交不同结果")
                 return existing
-            return self._put(c, "recovery_outbox", key, {"root_task_id": root_task_id,
+            return self._put(c, DocKind.RECOVERY_OUTBOX, key, {"root_task_id": root_task_id,
                 "resume_token": resume_token, "outcome": outcome, "status": "pending", "created_at": _now()}, task["research_id"])
 
     def dispatch_recovery_outbox(self, research_id=None):
         result = []
-        for item in self.list("recovery_outbox", research_id, status="pending"):
+        for item in self.list(DocKind.RECOVERY_OUTBOX, research_id, status="pending"):
             with self.connect(True) as c:
-                outbox = self._get(c, "recovery_outbox", item["id"])
+                outbox = self._get(c, DocKind.RECOVERY_OUTBOX, item["id"])
                 if outbox["status"] != "pending":
                     continue
-                task = self._get(c, "task", outbox["root_task_id"])
+                task = self._get(c, DocKind.TASK, outbox["root_task_id"])
                 project = self._project(c, item["research_id"])
                 try:
                     self.assert_progress(project, task.get("control_generation"))
                 except Exception:
-                    self._put(c, "recovery_outbox", item["id"], {**outbox, "status": "cancelled"}, item["research_id"])
+                    self._put(c, DocKind.RECOVERY_OUTBOX, item["id"], {**outbox, "status": "cancelled"}, item["research_id"])
                     continue
                 if project["status"] in {"paused", "pausing"}:
                     continue
                 if task["status"] != "waiting_recovery" or task.get("resume_token") != outbox["resume_token"]:
-                    self._put(c, "recovery_outbox", item["id"], {**outbox, "status": "stale"}, item["research_id"])
+                    self._put(c, DocKind.RECOVERY_OUTBOX, item["id"], {**outbox, "status": "stale"}, item["research_id"])
                     continue
-                self._put(c, "task", task["id"], {**task, "status": "pending", "recovery_outcome": outbox["outcome"],
+                self._put(c, DocKind.TASK, task["id"], {**task, "status": "pending", "recovery_outcome": outbox["outcome"],
                     "execution_phase": "resuming"}, item["research_id"])
-                self._put(c, "recovery_outbox", item["id"], {**outbox, "status": "delivered", "delivered_at": _now()}, item["research_id"])
+                self._put(c, DocKind.RECOVERY_OUTBOX, item["id"], {**outbox, "status": "delivered", "delivered_at": _now()}, item["research_id"])
                 self._emit(c, item["research_id"], "task.recovery_ready", {"task_id": task["id"], "resume_token": outbox["resume_token"]})
                 result.append(task["id"])
         return result
@@ -357,18 +359,19 @@ class ArbitrationStoreMixin:
     def _cancel_recovery(self, c, research_id, line_id=None, reason="scope_closed"):
         """Cancel waits and pending recovery work in the same transaction as scope closure."""
         import json
-        kinds = ("arbitration_request", "recovery_chain", "recovery_child", "recovery_wait", "dependency_wait", "decomposition_plan",
-                 "decomposition_part", "recovery_evidence", "recovery_resume_outbox", "recovery_outbox", "task")
-        rows = [dict(row) for row in c.execute("SELECT kind,id,data FROM documents WHERE research_id=?", (research_id,))
-                if row["kind"] in kinds]
+        placeholders = ",".join("?" for _ in RECOVERY_CANCEL_KINDS)
+        rows = [dict(row) for row in c.execute(
+            f"SELECT kind,id,data FROM documents WHERE research_id=? AND kind IN ({placeholders})",
+            (research_id, *RECOVERY_CANCEL_KINDS),
+        )]
         for row in rows:
             row["value"] = json.loads(row["data"])
         matching = lambda value: line_id is None or value.get("line_id", value.get("payload", {}).get("line_id")) == line_id
-        parents = {row["id"] for row in rows if row["kind"] == "task" and matching(row["value"])}
-        requests = {row["id"] for row in rows if row["kind"] == "arbitration_request" and matching(row["value"])}
+        parents = {row["id"] for row in rows if row["kind"] == DocKind.TASK and matching(row["value"])}
+        requests = {row["id"] for row in rows if row["kind"] == DocKind.ARBITRATION_REQUEST and matching(row["value"])}
         chains = {row["value"].get("recovery_chain_id") for row in rows if row["id"] in requests}
         chains.discard(None)
-        plans = {row["id"] for row in rows if row["kind"] in {"decomposition_plan", "recovery_evidence", "dependency_wait"}
+        plans = {row["id"] for row in rows if row["kind"] in {DocKind.DECOMPOSITION_PLAN, DocKind.RECOVERY_EVIDENCE, DocKind.DEPENDENCY_WAIT}
                  and (matching(row["value"]) or row["value"].get("arbitration_id") in requests)}
         parents.update(row["value"].get("root_task_id") for row in rows if row["id"] in plans)
         parents.discard(None)
@@ -382,13 +385,13 @@ class ArbitrationStoreMixin:
             if not related or value.get("status") not in active:
                 continue
             # Existing experiments still need monitoring; only recovery tasks/waits are cancelled on direction finish.
-            if kind == "task" and value.get("status") != "waiting_recovery" and value.get("kind") not in {"decomposition_part", "recovery_role"} and value.get("payload", {}).get("dependency_wait_id") not in plans:
+            if kind == DocKind.TASK and value.get("status") != "waiting_recovery" and value.get("kind") not in {"decomposition_part", "recovery_role"} and value.get("payload", {}).get("dependency_wait_id") not in plans:
                 continue
-            if kind == "arbitration_request":
+            if kind == DocKind.ARBITRATION_REQUEST:
                 self._arbitration_event(c, value, "cancelled", reason=reason)
             else:
                 self._put(c, kind, row["id"], {**value, "status": "cancelled", "cancelled_at": _now(), "reason": reason}, research_id)
-                if kind == "dependency_wait":
+                if kind == DocKind.DEPENDENCY_WAIT:
                     self._emit(c, research_id, "dependency.cancelled", {"arbitration_id": value["arbitration_id"],
                         "task_id": value["root_task_id"], "reason": reason}, line_id=value["line_id"])
 
@@ -398,12 +401,12 @@ class ArbitrationStoreMixin:
         if not decision_task_id.endswith(":finish"):
             return None
         arbitration_id = decision_task_id.removesuffix(":finish")
-        request = self._get(c, "arbitration_request", arbitration_id)
+        request = self._get(c, DocKind.ARBITRATION_REQUEST, arbitration_id)
         if request is None:
             return None
         if request["research_id"] != research_id:
             raise _error("cross_project_reference", "收束仲裁不属于当前研究")
-        record = self._get(c, "arbitration_decision", request.get("decision_id", ""))
+        record = self._get(c, DocKind.ARBITRATION_DECISION, request.get("decision_id", ""))
         if not record or record.get("decision_hash") != request.get("decision_hash"):
             raise _error("arbitration_not_decided", "收束需要已验证且持久保存的 God 判决")
         # The immutable record may use a historical contract. Verify its saved
@@ -423,11 +426,11 @@ class ArbitrationStoreMixin:
         if request.get("line_id") and request["line_id"] != target:
             raise _error("arbitration_action_forbidden", "单线仲裁不能结束其他方向或项目")
         if not target:
-            snapshot = self._get(c, "arbitration_snapshot", request["snapshot_id"])
+            snapshot = self._get(c, DocKind.ARBITRATION_SNAPSHOT, request["snapshot_id"])
             if request["scope_kind"] not in {"discussion", "boss_assignment"} or (snapshot or {}).get("sections", {}).get("role") != "boss":
                 raise _error("arbitration_action_forbidden", "只有项目级 Boss 仲裁可以结束项目")
         key = digest([arbitration_id, request["decision_hash"], "finish_scope"])
-        existing = self._get(c, "arbitration_effect", key)
+        existing = self._get(c, DocKind.ARBITRATION_EFFECT, key)
         if existing:
             return existing
         if not dispatch_allowed:
@@ -440,15 +443,15 @@ class ArbitrationStoreMixin:
         if request["control_generation"] != candidate["generation"]:
             raise _error("stale_generation", "God 收束与 Boss 控制确认的代次不匹配")
         self._arbitration_event(c, request, "applying")
-        effect = self._put(c, "arbitration_effect", key, {"arbitration_id": arbitration_id,
+        effect = self._put(c, DocKind.ARBITRATION_EFFECT, key, {"arbitration_id": arbitration_id,
             "decision_hash": request["decision_hash"], "effect_kind": "finish_scope",
             "payload": {"decision_task_id": decision_task_id, "boss_effects_operation_id": operation_id,
                         "finish_line_ids": candidate["ending"]}, "control_receipt": receipt,
             "applied_at": _now(), "resume_point": request["resume_point"],
             "scope_revision": request["scope_revision"]}, research_id)
         self._arbitration_event(c, self._arbitration(c, arbitration_id), "applied", effect_id=key)
-        chain = self._get(c, "recovery_chain", request["recovery_chain_id"])
+        chain = self._get(c, DocKind.RECOVERY_CHAIN, request["recovery_chain_id"])
         if chain and chain["status"] != "cancelled":
-            self._put(c, "recovery_chain", chain["id"], {**chain, "status": "fulfilled",
+            self._put(c, DocKind.RECOVERY_CHAIN, chain["id"], {**chain, "status": "fulfilled",
                 "fulfilled_at": _now(), "result_hash": request["decision_hash"]}, research_id)
         return effect

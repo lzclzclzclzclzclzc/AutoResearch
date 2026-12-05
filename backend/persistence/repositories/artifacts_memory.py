@@ -63,8 +63,8 @@ class ArtifactsMemoryRepositoryMixin:
             self._update_project(c, research_id, memory_version=version)
             result = {"memory_version": version, "status": "applied"}
             c.execute(
-                "UPDATE business_operations SET status='applied',receipt=?,result=? WHERE id=?",
-                (canonical(receipt), canonical(result), op["id"]),
+                "UPDATE business_operations SET status='applied',receipt=?,result=?,updated_at=? WHERE id=?",
+                (canonical(receipt), canonical(result), now(), op["id"]),
             )
             self._emit(c, research_id, "memory.version_created", result)
             return result
@@ -89,8 +89,8 @@ class ArtifactsMemoryRepositoryMixin:
                 return existing
             result = self._put(c, "report", report_id, {**report, "receipt": receipt, "status": "completed"}, research_id)
             c.execute(
-                "UPDATE business_operations SET status='applied',receipt=?,result=? WHERE id=?",
-                (canonical(receipt), canonical(result), operation["id"]),
+                "UPDATE business_operations SET status='applied',receipt=?,result=?,updated_at=? WHERE id=?",
+                (canonical(receipt), canonical(result), now(), operation["id"]),
             )
             self._emit(c, research_id, "report.completed", {"report_id": report_id, "artifact_id": report.get("artifact_id")})
             return result
