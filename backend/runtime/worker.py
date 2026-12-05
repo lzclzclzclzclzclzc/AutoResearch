@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 
 from backend.adapters.dsh import ResearchStopped, RuntimeBlocked, kill_tree
+from backend.persistence.resilience import is_storage_busy
 from backend.persistence.store import Store, now
 from backend.graphs.legacy_v1 import has_legacy_v1_activity
 from backend.graphs.tasks import current_task, TaskSuspended
@@ -54,6 +55,25 @@ async def sync_control_stops(store, control):
         try:
             status = await asyncio.to_thread(control.status, project["id"])
             if status.get("stop_id"):
+                unfinished = status.get("unfinished") or []
+                if unfinished:
+                    executions = {
+                        item.get("execution_attempt_id", item["id"]): item
+                        for item in store.list("execution", project["id"])
+                    }
+                    completed_any = False
+                    for entry in unfinished:
+                        execution_id = entry.get("execution_id")
+                        saved = executions.get(execution_id)
+                        if (
+                            saved
+                            and saved.get("exit_confirmed") is True
+                            and saved.get("status") in {"interrupted", "completed", "failed"}
+                        ):
+                            await asyncio.to_thread(control.complete_execution, execution_id)
+                            completed_any = True
+                    if completed_any:
+                        status = await asyncio.to_thread(control.status, project["id"])
                 await asyncio.to_thread(store.sync_stop, project["id"], status)
                 await asyncio.to_thread(control.mark_db_synced, project["id"], status["stop_id"],
                     resources_reconciled=store.project(project["id"])["status"] == "terminated")
@@ -222,7 +242,7 @@ async def retry_startup(operation, stop=None):
             delay = min(5, delay * 2)
 
 
-async def reconcile_worker_executions(store):
+async def reconcile_worker_executions(store, control=None):
     import psutil
 
     for execution in store.list("execution"):
@@ -250,12 +270,84 @@ async def reconcile_worker_executions(store):
                     # Job members. Keep native Job accounting authoritative.
                     receipt["process_tree_complete"] = False
             identity = {**execution, **receipt}
-            confirmed = execution.get("mode") == "demo" or await asyncio.to_thread(
-                execution_process_exited, identity,
+            never_spawned = (
+                execution.get("status") in {"registered", "running"}
+                and not pid
+                and not execution.get("process_tree")
+                and (execution.get("runtime_containment") or {}).get("kind") != "windows_job"
+            )
+            confirmed = (
+                execution.get("mode") == "demo"
+                or never_spawned
+                or await asyncio.to_thread(execution_process_exited, identity)
             )
             store.patch("execution", execution["id"], **receipt,
                 status="interrupted" if confirmed else "unknown",
                 exit_confirmed=confirmed, exit_reconciled=confirmed)
+            if confirmed and control is not None:
+                execution_id = execution.get("execution_attempt_id", execution["id"])
+                try:
+                    await asyncio.to_thread(control.complete_execution, execution_id)
+                except Exception as error:
+                    print(json.dumps({
+                        "event": "worker_control_complete_failed",
+                        "execution_id": execution_id,
+                        "code": getattr(error, "code", type(error).__name__),
+                    }), flush=True)
+
+
+async def drain_deferred_retries(store, control, deferred_retries):
+    """Retry deferred tasks per item without letting one bad entry stall the loop."""
+    from backend.runtime.control import ControlUnavailable
+
+    for task_id, entry in list(deferred_retries.items()):
+        try:
+            task, failure = entry
+            p = store.project(task["research_id"])
+            if p["status"] in {"terminated", "terminating", "completed", "quarantined"}:
+                deferred_retries.pop(task_id, None)
+                continue
+            if await execution_exit_proven(store, control, task):
+                if has_legacy_v1_activity(store, task["research_id"]):
+                    await recover_arbitration_leases(store, control, source_task_id=task_id)
+                saved = store.get("task", task_id)
+                delay = min(30, 2 ** min((saved or {}).get("infrastructure_retries", 0), 5))
+                store.retry_task(task_id, *failure, delay_seconds=delay)
+                deferred_retries.pop(task_id, None)
+        except Exception as error:
+            transient = bool(
+                is_storage_busy(error)
+                or (isinstance(error, ControlUnavailable) and error.code == "control_unavailable")
+                or isinstance(error, (OSError, TimeoutError, ConnectionError))
+            )
+            if not transient:
+                deferred_retries.pop(task_id, None)
+            print(json.dumps({
+                "event": "worker_deferred_retry_error" if transient else "worker_deferred_retry_dropped",
+                "task_id": task_id,
+                "code": getattr(error, "code", type(error).__name__),
+            }), flush=True)
+
+
+async def reconcile_projects(store, control):
+    """Reconcile completion, liveness, and pause per project with fault isolation."""
+    for project in store.projects():
+        try:
+            if project["status"] == "running" and all(line["phase"] == "completed" for line in store.lines(project["id"])):
+                if not any(t["research_id"] == project["id"] and t["status"] in {"pending", "running", "waiting_recovery", "retry_wait"} for t in store.list("task")):
+                    await asyncio.to_thread(store.advance_project_completion, project["id"], control)
+                    project = store.project(project["id"])
+            if project["status"] in {"running", "blocked"}:
+                project = store.reconcile_project_liveness(project["id"])
+            if project["status"] == "pausing" and not any(t["research_id"] == project["id"] and t["status"] == "running" for t in store.list("task")):
+                store.update_project(project["id"], status="paused")
+                store.emit(project["id"], "research.paused", {"deadline_at": project["deadline_at"]})
+        except Exception as error:
+            print(json.dumps({
+                "event": "worker_project_reconcile_failed",
+                "research_id": project.get("id") if isinstance(project, dict) else None,
+                "code": getattr(error, "code", type(error).__name__),
+            }), flush=True)
 
 
 async def run_worker(data_dir, control_url, runner_url):
@@ -281,7 +373,7 @@ async def run_worker(data_dir, control_url, runner_url):
     handoff_drain, last_handoff_drain = None, 0
     # A previous SDK owner cannot survive unnoticed. Its children also have an
     # owner-death watchdog; unknown process identities keep execution blocked.
-    await retry_startup(lambda: reconcile_worker_executions(store), stop)
+    await retry_startup(lambda: reconcile_worker_executions(store, control), stop)
     await retry_startup(lambda: recover_arbitration_leases(store, control) if has_legacy_v1_activity(store) else None, stop)
     await retry_startup(lambda: sync_runner_states(store, runner), stop)
     await retry_startup(lambda: recover_running_tasks(store, control), stop)
@@ -419,18 +511,7 @@ async def run_worker(data_dir, control_url, runner_url):
                         "heartbeat_at": now(), "active_tasks": len(active), "dsh": engine.live.availability()})
                     await sync_control_stops(store, control)
                     await sync_runner_states(store, runner)
-                    for task_id, (task, failure) in list(deferred_retries.items()):
-                        p = store.project(task["research_id"])
-                        if p["status"] in {"terminated", "terminating", "completed", "quarantined"}:
-                            deferred_retries.pop(task_id, None)
-                            continue
-                        if await execution_exit_proven(store, control, task):
-                            if has_legacy_v1_activity(store, task["research_id"]):
-                                await recover_arbitration_leases(store, control, source_task_id=task_id)
-                            saved = store.get("task", task_id)
-                            delay = min(30, 2 ** min((saved or {}).get("infrastructure_retries", 0), 5))
-                            store.retry_task(task_id, *failure, delay_seconds=delay)
-                            deferred_retries.pop(task_id, None)
+                    await drain_deferred_retries(store, control, deferred_retries)
                     legacy_v1_active = has_legacy_v1_activity(store)
                     if legacy_v1_active:
                         await engine.decompositions.dispatch()
@@ -454,29 +535,27 @@ async def run_worker(data_dir, control_url, runner_url):
                     for task in store.pending_tasks():
                         if len(active) >= capacity:
                             break
-                        if task["kind"] == "recovery_role" and (legacy_v1_active or has_legacy_v1_activity(store, task["research_id"])):
-                            job = store.get("recovery_evidence", task["payload"]["evidence_job_id"])
-                            request = store.get("arbitration_request", job["arbitration_id"]) if job else None
-                            if not request or request["status"] != "applied":
+                        try:
+                            if task["kind"] == "recovery_role" and (legacy_v1_active or has_legacy_v1_activity(store, task["research_id"])):
+                                job = store.get("recovery_evidence", task["payload"]["evidence_job_id"])
+                                request = store.get("arbitration_request", job["arbitration_id"]) if job else None
+                                if not request or request["status"] != "applied":
+                                    continue
+                            p = store.project(task["research_id"])
+                            if p["status"] in {"pausing", "paused", "blocked", "completed", "terminating", "terminated", "quarantined"}:
                                 continue
-                        p = store.project(task["research_id"])
-                        if p["status"] in {"pausing", "paused", "blocked", "completed", "terminating", "terminated", "quarantined"}:
-                            continue
-                        if task["kind"] != "supervisor" and not await asyncio.to_thread(control.allows_progress, p["id"], p["control_generation"]):
-                            continue
-                        claimed = store.claim_task(task["id"], owner)
-                        if claimed:
-                            active[task["id"]] = asyncio.create_task(execute(claimed))
-                    for project in store.projects():
-                        if project["status"] == "running" and all(line["phase"] == "completed" for line in store.lines(project["id"])):
-                            if not any(t["research_id"] == project["id"] and t["status"] in {"pending", "running", "waiting_recovery", "retry_wait"} for t in store.list("task")):
-                                await asyncio.to_thread(store.advance_project_completion, project["id"], control)
-                                project = store.project(project["id"])
-                        if project["status"] in {"running", "blocked"}:
-                            project = store.reconcile_project_liveness(project["id"])
-                        if project["status"] == "pausing" and not any(t["research_id"] == project["id"] and t["status"] == "running" for t in store.list("task")):
-                            store.update_project(project["id"], status="paused")
-                            store.emit(project["id"], "research.paused", {"deadline_at": project["deadline_at"]})
+                            if task["kind"] != "supervisor" and not await asyncio.to_thread(control.allows_progress, p["id"], p["control_generation"]):
+                                continue
+                            claimed = store.claim_task(task["id"], owner)
+                            if claimed:
+                                active[task["id"]] = asyncio.create_task(execute(claimed))
+                        except Exception as error:
+                            print(json.dumps({
+                                "event": "worker_task_admission_failed",
+                                "task_id": task.get("id") if isinstance(task, dict) else None,
+                                "code": getattr(error, "code", type(error).__name__),
+                            }), flush=True)
+                    await reconcile_projects(store, control)
                     await watchdog.poll({task_id for task_id, task in active.items() if not task.done()})
                 except Exception as error:
                     # Busy or unavailable business storage never blocks the independent stop service.

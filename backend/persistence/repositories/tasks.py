@@ -5,6 +5,7 @@ import hashlib
 import json
 
 from backend.persistence.primitives import StoreError, canonical, new_id, now
+from backend.persistence.resilience import is_storage_busy
 
 
 class TaskRepositoryMixin:
@@ -242,63 +243,83 @@ class TaskRepositoryMixin:
                 )
             ]
         result = {"applied": [], "pending": [], "conflicts": []}
+
+        class _ReceiptOnly:
+            def __init__(self, receipt):
+                self._receipt = receipt
+
+            def confirm_operation(self, *_args, **_kwargs):
+                return self._receipt
+
+            def allows_progress(self, *args, **kwargs):
+                return control.allows_progress(*args, **kwargs)
+
         for operation in operations:
+            receipt = None
             try:
-                receipt = control.get_confirmation(operation["id"])
-            except Exception:
-                result["pending"].append(operation["id"])
-                continue
-
-            class ReceiptOnly:
-                def confirm_operation(self, *_args, **_kwargs):
-                    return receipt
-
-                def allows_progress(self, *args, **kwargs):
-                    return control.allows_progress(*args, **kwargs)
-
-            receipt = self._confirm(operation, 0, ReceiptOnly())
-            if not receipt:
-                result["pending"].append(operation["id"])
-                continue
-            payload = json.loads(operation["payload"])
-            rid, kind = operation["research_id"], operation["kind"]
-            if kind == "completion_report":
-                applied = self._materialize_completion_report(operation, payload, ReceiptOnly())
-                result["applied" if applied.get("status") in {"report_pending", "cancelled", "superseded"} else "pending"].append(
-                    operation["id"]
-                )
-                continue
-            if kind == "boss_effects":
                 try:
-                    applied = self.apply_boss_effects(rid, payload["decision_task_id"], control=ReceiptOnly())
-                    result["applied" if applied.get("status") == "applied" else "pending"].append(operation["id"])
-                except StoreError as exc:
-                    if exc.code != "line_version_conflict":
-                        raise
+                    raw_receipt = control.get_confirmation(operation["id"])
+                except Exception:
+                    result["pending"].append(operation["id"])
+                    continue
+                receipt_control = _ReceiptOnly(raw_receipt)
+                receipt = self._confirm(operation, 0, receipt_control)
+                if not receipt:
+                    result["pending"].append(operation["id"])
+                    continue
+                payload = json.loads(operation["payload"])
+                rid, kind = operation["research_id"], operation["kind"]
+                if kind == "completion_report":
+                    applied = self._materialize_completion_report(operation, payload, receipt_control)
+                    result["applied" if applied.get("status") in {"report_pending", "cancelled", "superseded"} else "pending"].append(
+                        operation["id"]
+                    )
+                    continue
+                if kind == "boss_effects":
+                    try:
+                        applied = self.apply_boss_effects(rid, payload["decision_task_id"], control=receipt_control)
+                        result["applied" if applied.get("status") == "applied" else "pending"].append(operation["id"])
+                    except StoreError as exc:
+                        if exc.code != "line_version_conflict":
+                            raise
+                        with self.connect(True) as c:
+                            c.execute(
+                                "UPDATE business_operations SET status='recovery_conflict',receipt=?,updated_at=? WHERE id=?",
+                                (canonical(receipt), now(), operation["id"]),
+                            )
+                        result["conflicts"].append(operation["id"])
+                    continue
+                try:
+                    allowed = bool(control.allows_progress(rid, receipt.get("control_generation")))
+                except Exception:
+                    # The receipt is durable, but an unavailable gate does not prove
+                    # the project stopped. Retry before applying any terminal effects.
+                    result["pending"].append(operation["id"])
+                    continue
+                with self.connect(True) as c:
+                    current = c.execute("SELECT status FROM business_operations WHERE id=?", (operation["id"],)).fetchone()
+                    if not current or current["status"] != "pending_control_confirmation":
+                        continue
+                    project = self._project(c, rid)
+                    try:
+                        self.assert_progress(project, receipt.get("control_generation"))
+                    except StoreError:
+                        allowed = False
+                    self._apply_recovered_operation(c, operation, payload, receipt, allowed, result)
+            except Exception as exc:
+                if is_storage_busy(exc):
+                    result["pending"].append(operation["id"])
+                    continue
+                error_info = {"code": getattr(exc, "code", type(exc).__name__), "message": str(exc)}
+                try:
                     with self.connect(True) as c:
                         c.execute(
-                            "UPDATE business_operations SET status='recovery_conflict',receipt=?,updated_at=? WHERE id=?",
-                            (canonical(receipt), now(), operation["id"]),
+                            "UPDATE business_operations SET status='recovery_failed',receipt=?,result=?,updated_at=? WHERE id=? AND status='pending_control_confirmation'",
+                            (canonical(receipt) if receipt is not None else operation.get("receipt"), canonical({"error": error_info}), now(), operation["id"]),
                         )
-                    result["conflicts"].append(operation["id"])
-                continue
-            try:
-                allowed = bool(control.allows_progress(rid, receipt.get("control_generation")))
-            except Exception:
-                # The receipt is durable, but an unavailable gate does not prove
-                # the project stopped. Retry before applying any terminal effects.
-                result["pending"].append(operation["id"])
-                continue
-            with self.connect(True) as c:
-                current = c.execute("SELECT status FROM business_operations WHERE id=?", (operation["id"],)).fetchone()
-                if current["status"] != "pending_control_confirmation":
-                    continue
-                project = self._project(c, rid)
-                try:
-                    self.assert_progress(project, receipt.get("control_generation"))
-                except StoreError:
-                    allowed = False
-                self._apply_recovered_operation(c, operation, payload, receipt, allowed, result)
+                except Exception:
+                    pass
+                result.setdefault("errors", []).append(operation["id"])
         return result
 
     def commit_verification(self, cycle_id, submission_version_id, report, execution_generation, control):
