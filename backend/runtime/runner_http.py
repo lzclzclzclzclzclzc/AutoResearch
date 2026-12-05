@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from .control import ControlClient, ControlUnavailable
 from .control import _request as _default_request
+from .runner_resources import ResourceConflict
 
 if TYPE_CHECKING:
     from .runner import RunnerSupervisor
@@ -106,9 +107,17 @@ def create_app(
             return JSONResponse(status_code=403, content={"code": "runner_internal_only"})
         return await call_next(request)
 
+    @app.exception_handler(PermissionError)
+    async def forbidden(request, exc):
+        return JSONResponse(status_code=403, content={"code": "permission_denied", "retryable": False, "message": str(exc)})
+
+    @app.exception_handler(ResourceConflict)
+    async def conflict(request, exc):
+        return JSONResponse(status_code=409, content={"code": "resource_conflict", "retryable": True, "message": str(exc)})
+
     @app.exception_handler(ValueError)
     async def invalid(request, exc):
-        return JSONResponse(status_code=409, content={"code": "resource_conflict", "message": str(exc)})
+        return JSONResponse(status_code=409, content={"code": "local_operation_rejected", "retryable": False, "message": str(exc)})
 
     @app.exception_handler(ControlUnavailable)
     async def control_error(request, exc):

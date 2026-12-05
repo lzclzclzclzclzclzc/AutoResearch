@@ -67,10 +67,24 @@ function spawnSpec(descriptor, signal) {
     throw new Error('Invalid light CPU launch descriptor')
   // DSH merges explicit env onto its ambient base. Tombstones are necessary
   // even for non-secret names (including the loopback capability endpoint).
-  const env = Object.fromEntries(Object.keys(process.env).map(key => [key, undefined]))
+  const isWindows = process.platform === 'win32'
+  const descriptorUpper = isWindows ? new Set(Object.keys(descriptor.env).map(key => key.toUpperCase())) : null
+  const env = {}
+  for (const key of Object.keys(process.env)) {
+    if (isWindows && descriptorUpper.has(key.toUpperCase())) continue
+    env[key] = undefined
+  }
   // The pinned provider can add this proxy flag even when absent in process.env.
-  env.NODE_USE_ENV_PROXY = undefined
-  Object.assign(env, descriptor.env)
+  if (!isWindows || !descriptorUpper.has('NODE_USE_ENV_PROXY')) env.NODE_USE_ENV_PROXY = undefined
+  for (const [key, value] of Object.entries(descriptor.env)) {
+    if (isWindows && key.toUpperCase() === 'PATH') {
+      delete env.Path
+      delete env.PATH
+      env.PATH = value
+    } else {
+      env[key] = value
+    }
+  }
   return {
     argv: descriptor.argv, cwd: descriptor.cwd, env, signal, graceMs: 1_000,
     stdio: { stdin: 'ignore', stdout: { maxBytes: 16_384 }, stderr: { maxBytes: 16_384 } },

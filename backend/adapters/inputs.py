@@ -8,6 +8,7 @@ import json
 import mimetypes
 import os
 import shutil
+import time
 import uuid
 from pathlib import Path, PureWindowsPath
 
@@ -109,34 +110,117 @@ class ResearchInputs:
         except OSError as error:
             raise InputAccessError("Cannot verify opened input identity") from error
 
+    PROGRESS_CHECK_INTERVAL_SECONDS = 0.5
+
+    def _capture_cache_path(self, relative):
+        key = hashlib.sha256(
+            json.dumps(
+                [self.research_id, str(self.root), relative, self.context.get("line_id")],
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        return self.managed / "projects" / self.research_id / "input-captures" / ".cache" / f"{key}.json"
+
+    def _reuse_cached_capture(self, cache_path, relative, stat_info):
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if (
+            cached.get("research_id") != self.research_id
+            or cached.get("root") != str(self.root)
+            or cached.get("relative_path") != relative
+            or cached.get("line_id") != self.context.get("line_id")
+            or cached.get("st_size") != stat_info.st_size
+            or cached.get("st_mtime_ns") != stat_info.st_mtime_ns
+            or cached.get("st_ctime_ns") != getattr(stat_info, "st_ctime_ns", 0)
+            or cached.get("st_ino") != stat_info.st_ino
+        ):
+            return None
+        try:
+            artifact, immutable = self.store.artifact(cached["artifact_id"])
+            if (
+                artifact.get("research_id") != self.research_id
+                or artifact.get("line_id") != self.context.get("line_id")
+                or artifact.get("source_relative_path") != relative
+                or artifact.get("source_sha256") != cached.get("source_sha256")
+                or artifact.get("size_bytes") != stat_info.st_size
+                or immutable.stat().st_size != stat_info.st_size
+            ):
+                return None
+            return artifact, immutable, cached["source_sha256"]
+        except Exception:
+            return None
+
+    def _save_capture_cache(self, cache_path, relative, stat_info, artifact_id, source_hash):
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "research_id": self.research_id,
+            "root": str(self.root),
+            "relative_path": relative,
+            "line_id": self.context.get("line_id"),
+            "st_size": stat_info.st_size,
+            "st_mtime_ns": stat_info.st_mtime_ns,
+            "st_ctime_ns": getattr(stat_info, "st_ctime_ns", 0),
+            "st_ino": stat_info.st_ino,
+            "artifact_id": artifact_id,
+            "source_sha256": source_hash,
+        }
+        tmp = cache_path.with_name(f".{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cache_path)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def read(self, relative_path, offset=0):
         offset, source = self._offset(offset), self.resolve(relative_path)
         if not source.is_file():
             raise ValueError("Only regular input files can be read")
-        capture_dir = self.managed / "projects" / self.research_id / "input-captures" / uuid.uuid4().hex
-        capture_dir.mkdir(parents=True, exist_ok=False)
-        capture = capture_dir / source.name
+        if not self.progress():
+            raise InputAccessError("Research is stopped")
+        relative = source.relative_to(self.root).as_posix()
+        cache_path = self._capture_cache_path(relative)
+        capture_dir = None
         try:
-            with source.open("rb") as original, capture.open("xb") as copied:
+            with source.open("rb") as original:
                 self._opened_path(original)
                 before = os.fstat(original.fileno())
-                sha = hashlib.sha256()
-                while chunk := original.read(1024 * 1024):
+                reused = self._reuse_cached_capture(cache_path, relative, before)
+                if reused is not None:
+                    artifact, immutable, source_hash = reused
+                else:
+                    capture_dir = self.managed / "projects" / self.research_id / "input-captures" / uuid.uuid4().hex
+                    capture_dir.mkdir(parents=True, exist_ok=False)
+                    capture = capture_dir / source.name
+                    with capture.open("xb") as copied:
+                        sha = hashlib.sha256()
+                        last_progress = time.monotonic()
+                        while chunk := original.read(1024 * 1024):
+                            now = time.monotonic()
+                            if now - last_progress >= self.PROGRESS_CHECK_INTERVAL_SECONDS:
+                                if not self.progress():
+                                    raise InputAccessError("Research is stopped")
+                                last_progress = now
+                            copied.write(chunk)
+                            sha.update(chunk)
+                        after = os.fstat(original.fileno())
+                        self._opened_path(original)
+                        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                            raise InputAccessError("Input changed while it was captured")
                     if not self.progress():
                         raise InputAccessError("Research is stopped")
-                    copied.write(chunk)
-                    sha.update(chunk)
-                after = os.fstat(original.fileno())
-                self._opened_path(original)
-                if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
-                    raise InputAccessError("Input changed while it was captured")
-            if not self.progress():
-                raise InputAccessError("Research is stopped")
-            source_hash = sha.hexdigest()
-            relative = source.relative_to(self.root).as_posix()
-            artifact = self.store.register_artifact(self.research_id, capture, mimetypes.guess_type(source.name)[0] or "text/plain",
-                line_id=self.context.get("line_id"), source_kind="human_input", source_relative_path=relative, source_sha256=source_hash)
-            _, immutable = self.store.artifact(artifact["id"])
+                    source_hash = sha.hexdigest()
+                    artifact = self.store.register_artifact(
+                        self.research_id, capture, mimetypes.guess_type(source.name)[0] or "text/plain",
+                        line_id=self.context.get("line_id"), source_kind="human_input",
+                        source_relative_path=relative, source_sha256=source_hash,
+                    )
+                    _, immutable = self.store.artifact(artifact["id"])
+                    self._save_capture_cache(cache_path, relative, before, artifact["id"], source_hash)
             with immutable.open("rb") as handle:
                 handle.seek(offset)
                 raw = handle.read(self.TRANSPORT_LIMIT)
@@ -151,6 +235,9 @@ class ResearchInputs:
                 raw = raw[:(self.TRANSPORT_LIMIT // 2)]
                 result.update(encoding="base64", data_base64=base64.b64encode(raw).decode("ascii"),
                     next_offset=offset + len(raw), eof=offset + len(raw) >= artifact["size_bytes"])
+                self.store.emit(self.research_id, "research.input_read", {"artifact_id": artifact["id"], "source_relative_path": relative,
+                    "source_sha256": source_hash, "offset": offset, "read_bytes": len(raw)}, agent_id=self.context["agent_id"],
+                    task_id=self.context["task_id"])
                 return result
             # Bound serialized UTF-8 response, including escaped controls/metadata.
             count = len(raw)
@@ -170,6 +257,7 @@ class ResearchInputs:
                 task_id=self.context["task_id"])
             return result
         finally:
-            if not capture_dir.resolve().is_relative_to(self.managed):
-                raise InputAccessError("Input capture cleanup escaped managed storage")
-            shutil.rmtree(capture_dir)
+            if capture_dir is not None:
+                if not capture_dir.resolve().is_relative_to(self.managed):
+                    raise InputAccessError("Input capture cleanup escaped managed storage")
+                shutil.rmtree(capture_dir)

@@ -440,3 +440,36 @@ for (const loseCancel of [false, true]) test(`a committed claim with all replies
   assert.equal(completion?.process_tree_exited, true);
   assert.equal(service.requests.some(body => body.operation === 'status'), false, 'known no-spawn facts should not wait for the full publication cleanup budget');
 });
+
+test('Windows Path/PATH keys are normalized case-insensitively without undefined collision', { skip: process.platform !== 'win32' }, async t => {
+  const native = provider(t);
+  const savedPath = process.env.Path;
+  const savedUpperPath = process.env.PATH;
+  delete process.env.PATH;
+  process.env.Path = 'C:\\Windows\\System32';
+  t.after(() => {
+    delete process.env.Path;
+    delete process.env.PATH;
+    if (savedPath !== undefined) process.env.Path = savedPath;
+    if (savedUpperPath !== undefined) process.env.PATH = savedUpperPath;
+  });
+  const winSpawn = { argv: ['python', 'bootstrap.py', 'context.json'], cwd: process.cwd(), env: { PATH: 'C:\\CustomPython', ALLOWED: 'yes' } };
+  let committed = false;
+  const service = await gateway(t, body => {
+    if (body.operation === 'prepare') return job('prepared');
+    if (body.operation === 'claim') return job('claimed', { spawn: winSpawn });
+    if (body.operation === 'status') {
+      if (committed) return finished();
+      native.done.resolve({ exitCode: 0, signal: null });
+      return job('running');
+    }
+    if (body.operation === 'complete') { committed = true; return finished(); }
+    throw new Error(`Unexpected ${body.operation}`);
+  });
+  const { definition } = tool(t, service.endpoint, native.subprocess);
+  const result = await definition.execute(args, { callId: 'call-win-path', signal: new AbortController().signal });
+  assert.deepEqual(result, finalResult);
+  const [spec] = native.spawned;
+  assert.equal(spec.env.PATH, 'C:\\CustomPython');
+  assert.equal(Object.hasOwn(spec.env, 'Path'), false);
+});

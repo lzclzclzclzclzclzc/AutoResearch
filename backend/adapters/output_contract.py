@@ -21,12 +21,31 @@ def bindings(schema, context):
         return {'evidence_log_hash': context['evidence_log_hash']}
     if name == 'GodDecision' and context.get('arbitration_request'):
         request = context['arbitration_request']
-        return {'arbitration_id': request.get('arbitration_id', request.get('id')),
-                'snapshot_hash': request['snapshot_hash'], 'target_schema_hash': request.get('target_schema_hash')}
+        bound = {'arbitration_id': request.get('arbitration_id', request.get('id')),
+                 'snapshot_hash': request['snapshot_hash']}
+        target = request.get('target_schema_hash')
+        if isinstance(target, str):
+            target = target.strip()
+        if not target:
+            target_schema = context.get('target_schema') or (context.get('snapshot') or {}).get('target_schema')
+            if isinstance(target_schema, dict):
+                target = digest(target_schema)
+            elif hasattr(target_schema, 'model_json_schema'):
+                target = digest(target_schema.model_json_schema())
+            elif request.get('target_schema_name'):
+                from packages.contracts import research
+                target_cls = getattr(research, request['target_schema_name'], None)
+                if hasattr(target_cls, 'model_json_schema'):
+                    target = digest(target_cls.model_json_schema())
+        if target:
+            bound['target_schema_hash'] = target
+        return bound
     return {}
 
 
 def bind_metadata(schema, value, context):
+    if not isinstance(value, dict):
+        raise ValueError("Model output must be a JSON object")
     value = copy.deepcopy(value)
     bound = bindings(schema, context)
     if schema.__name__ == 'GodDecision':

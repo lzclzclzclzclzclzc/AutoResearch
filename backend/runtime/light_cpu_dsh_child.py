@@ -11,6 +11,7 @@ RLIMIT_AS is not an aggregate process-tree memory quota; DSH owns tree cleanup.
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
@@ -22,13 +23,51 @@ from pathlib import Path
 
 # DSH starts this file with the calculation workspace as its current directory.
 _REPO_ROOT = str(Path(__file__).resolve().parents[2])
-if _REPO_ROOT not in sys.path:
+_ADDED_REPO_ROOT = _REPO_ROOT not in sys.path
+if _ADDED_REPO_ROOT:
     sys.path.insert(0, _REPO_ROOT)
 
 from backend.runtime import processes, win_job
 
 
+MAX_RESULT_JSON_BYTES = 4 * 1024 * 1024
 _job_handle = None
+
+
+def read_bounded_result_text(path: Path, max_bytes: int = MAX_RESULT_JSON_BYTES) -> str:
+    """Read result.json text with a hard byte cap to prevent parent OOM."""
+    size = path.stat().st_size
+    if size > max_bytes:
+        raise ValueError(f"result.json exceeds maximum allowed size ({size} > {max_bytes} bytes)")
+    with path.open("rb") as stream:
+        raw = stream.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"result.json exceeds maximum allowed size (> {max_bytes} bytes)")
+    return raw.decode("utf-8")
+
+
+def _duplicate_query_handle(raw_handle: int) -> int:
+    kernel, w = win_job.kernel, win_job.w
+    current = kernel.GetCurrentProcess()
+    kernel.DuplicateHandle.argtypes = [
+        w.HANDLE, w.HANDLE, w.HANDLE,
+        ctypes.POINTER(w.HANDLE), w.DWORD, w.BOOL, w.DWORD,
+    ]
+    kernel.DuplicateHandle.restype = w.BOOL
+    query_handle = w.HANDLE()
+    win_job.check_win32(
+        kernel.DuplicateHandle(
+            current,
+            raw_handle,
+            current,
+            ctypes.byref(query_handle),
+            win_job.JOB_OBJECT_QUERY,
+            False,
+            0,
+        ),
+        "duplicate read-only job handle",
+    )
+    return int(query_handle.value)
 
 
 def apply_limits(cpu_cores: int, memory_bytes: int) -> None:
@@ -60,7 +99,11 @@ def apply_limits(cpu_cores: int, memory_bytes: int) -> None:
         raise
     # Closing this while we are alive would kill this process as well. Do not
     # register an atexit close or make the handle available to descendants.
-    _job_handle = job.detach()
+    # Keep the full-access KILL_ON_JOB_CLOSE handle out of module globals so
+    # child scripts cannot lift limits via SetInformationJobObject; expose only
+    # a non-inheritable read-only (JOB_OBJECT_QUERY) duplicate for inspection.
+    raw_handle = job.detach()
+    _job_handle = _duplicate_query_handle(raw_handle)
 
 
 def _redirect_logging(workspace: Path) -> None:
@@ -150,12 +193,17 @@ def main(argv: list[str] | None = None) -> int:
         _write_durable(Path(spec["identity_path"]), {"pid": pid, "create_time": created, "launch_token": token})
         _wait_for_gate(spec)
         os.chdir(workspace)
+        if _ADDED_REPO_ROOT and _REPO_ROOT in sys.path:
+            sys.path.remove(_REPO_ROOT)
         # Reuse the existing child, including ordinary runpy semantics, evidence
         # loading, NumPy/pandas JSON encoding, and optional text result previews.
         script = workspace / "run_numeric.py"
         sys.argv = [str(script), spec["inputs_path"], spec["result_path"]]
         sys.path.insert(0, str(workspace))
         runpy.run_path(str(script), run_name="__main__")
+        result_path = Path(spec["result_path"])
+        if result_path.exists():
+            read_bounded_result_text(result_path)
         return 0
     except Exception:
         traceback.print_exc()

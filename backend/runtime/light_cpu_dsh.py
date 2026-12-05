@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 from .control import ControlUnavailable, _canonical, iso_now, timestamp
+from .light_cpu_dsh_child import MAX_RESULT_JSON_BYTES, read_bounded_result_text
 from .processes import identity_alive, sanitized_environment
 from .scientific_json import loads as scientific_loads, numeric_status
 
@@ -462,14 +463,18 @@ class DshLightCpuProtocol:
                 path = Path(final['result_path'])
                 if path.exists():
                     try:
-                        final['result'] = scientific_loads(path.read_text(encoding='utf-8'))['result']
+                        final['result'] = scientific_loads(read_bounded_result_text(path, MAX_RESULT_JSON_BYTES))['result']
                         final['result_numeric_status'] = numeric_status(final['result'])
                     except (ValueError, KeyError, TypeError) as error:
                         final.update(state='execution_failed', terminal_state='execution_failed',
                             error='Invalid calculation result preview: ' + str(error)[:400])
                 preview = path.with_suffix('.txt')
                 if preview.exists():
-                    final['result_text'] = preview.read_text(encoding='utf-8')
+                    try:
+                        final['result_text'] = read_bounded_result_text(preview, MAX_RESULT_JSON_BYTES)
+                    except ValueError:
+                        with preview.open('rb') as stream:
+                            final['result_text'] = stream.read(65536).decode('utf-8', errors='replace')
             if final['state'] != 'completed' or final.get('workspace_dir'):
                 service._artifacts(Store(service.data_dir), final)
             # Persist all artifacts before releasing capacity or acknowledging

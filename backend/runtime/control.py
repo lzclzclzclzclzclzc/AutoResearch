@@ -570,10 +570,14 @@ def _request(url: str, body: dict | None = None, token: str | None = None, timeo
             detail = json.loads(exc.read(8192))
         except (OSError, ValueError):
             detail = {}
+        if exc.code == 403:
+            raise PermissionError(detail.get("message") or "Local supervisor denied the operation") from exc
         if detail.get("code") == "control_unavailable":
             raise ControlUnavailable("本机服务暂时不可用") from exc
         if detail.get("code") == "control_journal_incomplete":
             raise ControlUnavailable("控制日志存在未确认或损坏记录，启动门禁已关闭；请检查控制服务恢复状态。", "control_journal_incomplete") from exc
+        if exc.code == 409 and detail.get("code") == "resource_conflict" and detail.get("retryable", True):
+            raise ControlUnavailable(detail.get("message") or "本机资源暂时繁忙") from exc
         if 400 <= exc.code < 500 and exc.code not in {408, 429}:
             raise ControlUnavailable("Local supervisor rejected the operation", "local_operation_rejected") from exc
         raise ControlUnavailable("Local supervisor is unavailable or rejected the operation") from exc

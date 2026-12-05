@@ -1,8 +1,10 @@
 """Capability-scoped research tools; model tools never receive service secrets."""
 from __future__ import annotations
 
+import codecs
 import json
 import hashlib
+import os
 import re
 import secrets
 import threading
@@ -137,10 +139,14 @@ def visible_markdown(raw: str) -> str:
 
 
 class ToolGateway:
+    EVIDENCE_PAGE_BYTES = 128 * 1024
+
     def __init__(self, store, control, runner):
         self.store, self.control, self.runner = store, control, runner
         self.capabilities = {}
         self.lock = threading.RLock()
+        self.stream_lock = threading.RLock()
+        self._verified_evidence = set()
         gateway = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -174,7 +180,7 @@ class ToolGateway:
                         self.send_header("Retry-After", "1")
                     self.end_headers()
                     self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -189,17 +195,58 @@ class ToolGateway:
             self.capabilities[token] = context
         return token
 
+    def _stream_lock(self):
+        return getattr(self, "stream_lock", self.lock)
+
+    def _verify_evidence_file(self, handle, path, expected_sha256, expected_size=None):
+        stat_info = os.fstat(handle.fileno())
+        if expected_size is not None and stat_info.st_size != expected_size:
+            raise PermissionError("Evidence integrity check failed")
+        cache_key = (
+            str(path),
+            stat_info.st_ino,
+            stat_info.st_size,
+            stat_info.st_mtime_ns,
+            getattr(stat_info, "st_ctime_ns", 0),
+            expected_sha256,
+        )
+        with self.lock:
+            verified = getattr(self, "_verified_evidence", None)
+            if verified is None:
+                verified = set()
+                self._verified_evidence = verified
+            if cache_key in verified:
+                return
+        if hashlib.file_digest(handle, "sha256").hexdigest() != expected_sha256:
+            raise PermissionError("Evidence integrity check failed")
+        with self.lock:
+            self._verified_evidence.add(cache_key)
+
+    @staticmethod
+    def _decode_utf8_page(content, offset, total_bytes):
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        text = decoder.decode(content, final=offset + len(content) >= total_bytes)
+        used = len(content) - len(decoder.getstate()[0])
+        if used == 0 and content:
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            text = decoder.decode(content, final=True)
+            used = len(content)
+        return text, used
+
     def revoke(self, token, interrupted=False):
         with self.lock:
             context = self.capabilities.pop(token, None)
         if context and interrupted:
-            for stream in context.get("stream_records", {}).values():
+            with self._stream_lock():
+                streams = list(context.get("stream_records", {}).values())
+            for stream in streams:
                 if stream.get("message_id") and not stream.get("finished"):
                     self.store.complete_stream_message(stream["message_id"], stream["visible"], status="interrupted")
 
     def last_message(self, token):
         with self.lock:
             context = self.capabilities.get(token, {})
+        with self._stream_lock():
             records = context.get("stream_records", {})
             return next((record.get("message_id") for record in reversed(list(records.values())) if record.get("message_id")), None)
 
@@ -263,14 +310,14 @@ class ToolGateway:
                     if artifact["research_id"] != research_id or artifact["sha256"] != value["sha256"]:
                         raise PermissionError("Final discussion evidence binding mismatch")
                     with path.open("rb") as handle:
-                        if hashlib.file_digest(handle, "sha256").hexdigest() != value["sha256"]:
-                            raise PermissionError("Evidence integrity check failed")
+                        self._verify_evidence_file(handle, path, value["sha256"], value.get("size_bytes"))
                         handle.seek(offset)
                         page = handle.read(16384)
+                    text, used = self._decode_utf8_page(page, offset, value["size_bytes"])
                     return {"finalization_id": snapshot["id"], "snapshot_hash": snapshot["snapshot_hash"],
                         "section": section, "sha256": value["sha256"], "offset": offset,
-                        "next_offset": offset + len(page), "total_length": value["size_bytes"],
-                        "text": page.decode("utf-8", errors="replace")}
+                        "next_offset": offset + used, "total_length": value["size_bytes"],
+                        "text": text}
                 text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
                 page = text[offset:offset + 16384]
                 return {"finalization_id": snapshot["id"], "snapshot_hash": snapshot["snapshot_hash"],
@@ -317,15 +364,14 @@ class ToolGateway:
                     raise PermissionError("Raw evidence from another research line is unavailable")
             if role == "paper" and args["artifact_id"] not in context.get("permitted_artifact_ids", []):
                 raise PermissionError("Report only reads its frozen evidence snapshot")
-            with path.open("rb") as handle:
-                if hashlib.file_digest(handle, "sha256").hexdigest() != artifact["sha256"]:
-                    raise PermissionError("Evidence integrity check failed")
             offset = max(0, int(args.get("offset", 0)))
             with path.open("rb") as handle:
+                self._verify_evidence_file(handle, path, artifact["sha256"], artifact.get("size_bytes"))
                 handle.seek(offset)
-                content = handle.read(128 * 1024)
+                content = handle.read(self.EVIDENCE_PAGE_BYTES)
+            text, used = self._decode_utf8_page(content, offset, artifact["size_bytes"])
             return {"artifact_id": artifact["id"], "sha256": artifact["sha256"], "offset": offset,
-                "next_offset": offset + len(content), "total_bytes": artifact["size_bytes"], "text": content.decode("utf-8", errors="replace")}
+                "next_offset": offset + used, "total_bytes": artifact["size_bytes"], "text": text}
         if name == "read_shared_memory":
             if role == "organizer":
                 raise PermissionError("Organizer receives scheduling metadata only")
@@ -385,7 +431,7 @@ class ToolGateway:
             return {"accepted": True, "seq": 0}
         # A wire cursor is accepted once before any cumulative buffer mutation.
         # Replayed chunks cannot corrupt the next snapshot's prefix.
-        with context.setdefault("stream_lock", threading.RLock()):
+        with self._stream_lock():
             chunk = redact_value(args.get("chunk", {}), context.get("redact_secret"))
             stream_id, cursor = str(args.get("stream_id")), int(args.get("cursor", 0))
             if cursor < 1:
