@@ -71,9 +71,7 @@ def research_configuration(research_id: str, request: Request):
 
 @router.delete("/api/research/{research_id}")
 def delete_research(research_id: str, request: Request, client_request_id: str | None = None):
-    key = client_request_id or request.headers.get("idempotency-key")
-    if not key:
-        raise StoreError("request_id_required", "删除记录需要幂等请求 ID", 422)
+    key = require_request_id(request, query_id=client_request_id, message="删除记录需要幂等请求 ID")
     return get_store(request).set_project_deleted(research_id, True, key)
 
 
@@ -121,43 +119,43 @@ def command(research_id: str, body: Command, request: Request):
     root = app.state.data_dir
     s = get_store(request)
     rid = require_request_id(request, body)
-    existing = s.get("command", rid)
-    if existing:
-        if existing.get("research_id") != research_id or existing.get("kind") != body.kind:
-            raise StoreError("idempotency_conflict", "请求 ID 已用于其他研究命令")
-        return existing
-    p = s.project(research_id)
-    s.assert_progress(p)
-    if p.get("started_at") and not app.state.control.allows_progress(research_id, p["control_generation"]):
-        supervisor = s.get("task", f"{research_id}:supervisor")
-        if (
-            body.kind in {"retry", "recover"}
-            and supervisor
-            and supervisor.get("status") in {"pending", "running", "failed", "blocked"}
-        ):
-            # Only unfinished initial supervision can repair a missing
-            # registration. Control retains all stop/restart tombstones.
-            control_status = app.state.control.status(research_id)
-            if control_status.get("state") == "unknown" and not control_status.get("stop_id"):
-                app.state.control.register_project(research_id, p["deadline_at"], p["control_generation"])
-        if not app.state.control.allows_progress(research_id, p["control_generation"]):
-            raise StoreError("control_denied", "独立控制服务不允许继续推进", 409)
-    if body.kind == "pause":
-        s.update_project(research_id, status="pausing")
-    elif body.kind in {"resume", "retry", "recover"}:
-        if body.kind == "resume" and p["status"] not in {"paused", "pausing"}:
-            raise StoreError("not_paused", "当前研究未暂停")
-        s.update_project(research_id, status="running" if p["started_at"] else "created", blocked_reason=None)
-        s.retry_failed_tasks(research_id)
-        s.emit(research_id, "research.resumed", {"deadline_at": p.get("deadline_at")})
-    elif body.kind == "rebind_credential":
-        # Rebinding rotates credentials for the frozen provider. Changing its
-        # identity, endpoint or model requires a new research project. Keep
-        # validation and the binding receipt in one transaction so a concurrent
-        # settings save cannot change the target between checking and binding.
-        with s.connect(True) as c:
-            current = s._project(c, research_id)
-            s.assert_progress(current, p["control_generation"])
+    payload = {"research_id": research_id, **body.model_dump(exclude={"client_request_id"})}
+
+    def work():
+        p = s.project(research_id)
+        s.assert_progress(p)
+        if p.get("started_at") and not app.state.control.allows_progress(research_id, p["control_generation"]):
+            supervisor = s.get("task", f"{research_id}:supervisor")
+            if (
+                body.kind in {"retry", "recover"}
+                and supervisor
+                and supervisor.get("status") in {"pending", "running", "failed", "blocked"}
+            ):
+                # Only unfinished initial supervision can repair a missing
+                # registration. Control retains all stop/restart tombstones.
+                control_status = app.state.control.status(research_id)
+                if control_status.get("state") == "unknown" and not control_status.get("stop_id"):
+                    app.state.control.register_project(research_id, p["deadline_at"], p["control_generation"])
+            if not app.state.control.allows_progress(research_id, p["control_generation"]):
+                raise StoreError("control_denied", "独立控制服务不允许继续推进", 409)
+        return p
+
+    def commit(c, p):
+        current = s._project(c, research_id)
+        s.assert_progress(current, p["control_generation"])
+        if body.kind == "pause":
+            s._update_project(c, research_id, status="pausing")
+        elif body.kind in {"resume", "retry", "recover"}:
+            if body.kind == "resume" and current["status"] not in {"paused", "pausing"}:
+                raise StoreError("not_paused", "当前研究未暂停")
+            s._update_project(c, research_id, status="running" if current["started_at"] else "created", blocked_reason=None)
+            s._retry_failed_tasks(c, research_id)
+            s._emit(c, research_id, "research.resumed", {"deadline_at": current.get("deadline_at")})
+        elif body.kind == "rebind_credential":
+            # Rebinding rotates credentials for the frozen provider. Changing its
+            # identity, endpoint or model requires a new research project. Keep
+            # validation and the binding receipt in one transaction so a concurrent
+            # settings save cannot change the target between checking and binding.
             provider_id = body.provider_config_id or current["provider_config_id"]
             provider = s._get(c, "provider", provider_id)
             if not provider:
@@ -179,20 +177,36 @@ def command(research_id: str, body: Command, request: Request):
             binding = {"provider_config_id": provider_id, "credential_version": provider["credential_version"]}
             s._update_project(c, research_id, **binding)
             s._emit(c, research_id, "credential.rebound", binding)
-            return s._put(
-                c,
-                "command",
-                rid,
-                {"command_id": rid, "kind": body.kind, "status": "applied", "created_at": now(), **binding},
-                research_id,
-            )
-    result = s.put(
+            return {
+                "command_id": rid,
+                "id": rid,
+                "research_id": research_id,
+                "kind": body.kind,
+                "status": "applied",
+                "created_at": now(),
+                "version": 1,
+                **binding,
+            }
+        return {
+            "command_id": rid,
+            "id": rid,
+            "research_id": research_id,
+            "kind": body.kind,
+            "status": "applied",
+            "created_at": now(),
+            "version": 1,
+        }
+
+    return s.idempotent_io(
         "command",
         rid,
-        {"command_id": rid, "kind": body.kind, "status": "applied", "created_at": now(), "version": 1},
-        research_id,
+        payload,
+        work,
+        commit,
+        legacy_kind="command",
+        legacy_match=lambda doc: doc.get("research_id") == research_id and doc.get("kind") == body.kind,
+        conflict_message="请求 ID 已用于其他研究命令",
     )
-    return result
 
 
 @router.post("/api/research/{research_id}/terminate", status_code=202)
@@ -235,7 +249,7 @@ async def command_status(command_id: str, request: Request):
     if command_id in app.state.stop_commands:
         return {"command_id": command_id, **(await run_control(app, "status", app.state.stop_commands[command_id]))}
     s = await asyncio.to_thread(app_store, app)
-    item = await asyncio.to_thread(s.get, "command", command_id)
+    item = await asyncio.to_thread(s.get_idempotent_result, "command", command_id, legacy_kind="command")
     if not item:
         raise StoreError("command_not_found", "命令不存在；停止命令请查询项目独立控制状态", 404)
     return item

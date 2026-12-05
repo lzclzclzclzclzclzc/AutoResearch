@@ -132,16 +132,17 @@ def test_rebind_binding_and_audit_roll_back_if_command_receipt_fails(binding_api
     research_id = create_project(client)
     before = store.project(research_id)
     store.patch("provider", "deepseek-default", credential_version=2)
-    original = store._put
+    original = store._persist_idempotency_result
 
-    def fail_command_receipt(connection, kind, object_id, *args, **kwargs):
-        if kind == "command":
+    def fail_command_receipt(connection, scope, req_id, *args, **kwargs):
+        if scope == "command":
             raise OSError("Injected command receipt write failure")
-        return original(connection, kind, object_id, *args, **kwargs)
+        return original(connection, scope, req_id, *args, **kwargs)
 
-    monkeypatch.setattr(store, "_put", fail_command_receipt)
+    monkeypatch.setattr(store, "_persist_idempotency_result", fail_command_receipt)
     response = rebind(client, research_id)
     assert response.status_code == 503, response.text
     assert store.project(research_id) == before
     assert store.get("command", "rebind-command") is None
+    assert store.get_idempotent_result("command", "rebind-command") is None
     assert not [event for event in store.events(research_id) if event["type"] == "credential.rebound"]

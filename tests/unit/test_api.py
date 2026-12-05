@@ -482,15 +482,23 @@ def test_dpapi_storage_version_rebind_and_export_never_expose_key(tmp_path):
 
 
 def test_terminate_is_not_delayed_by_a_business_command_waiting_on_write_lock(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
     c, app = client(tmp_path)
     rid = c.post("/api/research", json={"title": "API 测试任务", "topic": "Locked DB", "client_request_id": "locked-project"}).json()["research_id"]
     s = app.state.store
     entered = threading.Event()
-    original = s.update_project
-    def waiting_writer(*args, **kwargs):
-        entered.set()
-        return original(*args, **kwargs)
-    monkeypatch.setattr(s, "update_project", waiting_writer)
+    caller_thread = threading.get_ident()
+    original = s.connect
+
+    @contextmanager
+    def waiting_writer(write=False):
+        if write and threading.get_ident() != caller_thread:
+            entered.set()
+        with original(write) as conn:
+            yield conn
+
+    monkeypatch.setattr(s, "connect", waiting_writer)
     with ThreadPoolExecutor(max_workers=1) as executor:
         with s.connect(True):
             blocked = executor.submit(c.post, f"/api/research/{rid}/commands", json={"kind": "pause", "client_request_id": "locked-pause"})

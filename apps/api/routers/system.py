@@ -69,6 +69,8 @@ def get_team(request: Request):
 @router.put("/api/settings/team")
 def save_team(body: Team, request: Request):
     s = get_store(request)
+    rid = require_request_id(request, body)
+    payload = body.model_dump(exclude={"client_request_id"})
     values = body.model_dump(exclude={"client_request_id", "version"})
 
     def save(c):
@@ -77,7 +79,7 @@ def save_team(body: Team, request: Request):
             raise StoreError("version_conflict", "配置已变化，请重新读取后保存")
         return s._put(c, "settings", "team", values)
 
-    return s.idempotent("team", require_request_id(request, body), values, save)
+    return s.idempotent("team", rid, payload, save)
 
 
 @router.post("/api/settings/team/preview")

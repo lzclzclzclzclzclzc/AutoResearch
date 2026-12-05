@@ -59,8 +59,14 @@ async def run_control(app: FastAPI, method: str, *args, **kwargs):
     )
 
 
-def require_request_id(request: Request, payload: Input) -> str:
-    value = payload.client_request_id or request.headers.get("idempotency-key")
-    if not value:
-        raise StoreError("request_id_required", "写操作需要 client_request_id 或 Idempotency-Key", 422)
+def require_request_id(
+    request: Request,
+    payload: Input | None = None,
+    *,
+    query_id: str | None = None,
+    message: str = "写操作需要 client_request_id 或 Idempotency-Key",
+) -> str:
+    value = (payload.client_request_id if payload is not None else query_id) or request.headers.get("idempotency-key")
+    if not value or not str(value).strip():
+        raise StoreError("request_id_required", message, 422)
     return value

@@ -3,44 +3,48 @@ from datetime import datetime, timedelta, timezone
 
 
 class RuntimeRecoveryStoreMixin:
-    def retry_failed_tasks(self, research_id):
+    def _retry_failed_tasks(self, c, research_id):
         """Human retry refreshes externally blocked or exhausted arbitration scenes."""
         from backend.persistence.store import now
+        project = self._project(c, research_id)
+        self.assert_progress(project)
+        tasks = self._list(c, "task", research_id)
+        if ((project.get("error") or {}).get("code") == "report_missing"
+                and not any(task["kind"] == "paper" and task["status"] in
+                    {"pending", "running", "retry_wait", "waiting_recovery", "failed", "blocked"} for task in tasks)):
+            # A completed graph would just replay its cached result. Preserve
+            # terminal history and give an explicit human retry a fresh thread.
+            papers = [task for task in tasks if task["kind"] == "paper"
+                and task["id"] in project["error"].get("task_ids", [])]
+            if papers and not any(report.get("status") == "completed" for report in self._list(c, "report", research_id)):
+                prior = papers[-1]
+                task_id = prior["id"] + ":report-retry"
+                if not self._get(c, "task", task_id):
+                    self._put(c, "task", task_id, {"kind": "paper", "payload": prior["payload"],
+                        "status": "pending", "created_at": now(), "attempt": 0,
+                        "control_generation": project["control_generation"], "report_retry_of": prior["id"]}, research_id)
+                    self._emit(c, research_id, "task.report_retry", {"task_id": task_id, "prior_task_id": prior["id"]})
+        for task in tasks:
+            if task["status"] not in {"failed", "blocked"}:
+                continue
+            changes = {"status": "pending", "owner": None, "error": None,
+                "last_error": task.get("error")}
+            if (task.get("error") or {}).get("code") in {"arbitration_needs_external_input", "arbitration_exhausted"}:
+                changes.update(recovery_generation=task.get("recovery_generation", 0) + 1,
+                    recovery_marker=None, dependency_recovery_id=None, recovery_outcome=None)
+                event = "task.arbitration_retry" if (task.get("error") or {}).get("code") == "arbitration_exhausted" else "task.external_input_retry"
+                self._emit(c, research_id, event, {"task_id": task["id"],
+                    "recovery_generation": changes["recovery_generation"]})
+            elif (task.get("error") or {}).get("code") in {"model_response_invalid", "model_execution_failed"}:
+                changes["recovery_generation"] = task.get("recovery_generation", 0) + 1
+                self._emit(c, research_id, "task.model_retry", {"task_id": task["id"],
+                    "recovery_generation": changes["recovery_generation"]})
+            self._put(c, "task", task["id"], {**task, **changes}, research_id)
+
+    def retry_failed_tasks(self, research_id):
+        """Human retry refreshes externally blocked or exhausted arbitration scenes."""
         with self.connect(True) as c:
-            project = self._project(c, research_id)
-            self.assert_progress(project)
-            tasks = self.list("task", research_id)
-            if ((project.get("error") or {}).get("code") == "report_missing"
-                    and not any(task["kind"] == "paper" and task["status"] in
-                        {"pending", "running", "retry_wait", "waiting_recovery", "failed", "blocked"} for task in tasks)):
-                # A completed graph would just replay its cached result. Preserve
-                # terminal history and give an explicit human retry a fresh thread.
-                papers = [task for task in tasks if task["kind"] == "paper"
-                    and task["id"] in project["error"].get("task_ids", [])]
-                if papers and not any(report.get("status") == "completed" for report in self.list("report", research_id)):
-                    prior = papers[-1]
-                    task_id = prior["id"] + ":report-retry"
-                    if not self._get(c, "task", task_id):
-                        self._put(c, "task", task_id, {"kind": "paper", "payload": prior["payload"],
-                            "status": "pending", "created_at": now(), "attempt": 0,
-                            "control_generation": project["control_generation"], "report_retry_of": prior["id"]}, research_id)
-                        self._emit(c, research_id, "task.report_retry", {"task_id": task_id, "prior_task_id": prior["id"]})
-            for task in tasks:
-                if task["status"] not in {"failed", "blocked"}:
-                    continue
-                changes = {"status": "pending", "owner": None, "error": None,
-                    "last_error": task.get("error")}
-                if (task.get("error") or {}).get("code") in {"arbitration_needs_external_input", "arbitration_exhausted"}:
-                    changes.update(recovery_generation=task.get("recovery_generation", 0) + 1,
-                        recovery_marker=None, dependency_recovery_id=None, recovery_outcome=None)
-                    event = "task.arbitration_retry" if (task.get("error") or {}).get("code") == "arbitration_exhausted" else "task.external_input_retry"
-                    self._emit(c, research_id, event, {"task_id": task["id"],
-                        "recovery_generation": changes["recovery_generation"]})
-                elif (task.get("error") or {}).get("code") in {"model_response_invalid", "model_execution_failed"}:
-                    changes["recovery_generation"] = task.get("recovery_generation", 0) + 1
-                    self._emit(c, research_id, "task.model_retry", {"task_id": task["id"],
-                        "recovery_generation": changes["recovery_generation"]})
-                self._put(c, "task", task["id"], {**task, **changes}, research_id)
+            return self._retry_failed_tasks(c, research_id)
 
     def effective_boss_task_id(self, task_id):
         while revision := self.get("boss_reconsideration", task_id):

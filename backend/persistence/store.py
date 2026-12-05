@@ -13,6 +13,7 @@ from pathlib import Path
 from backend.persistence.arbitration_store import ArbitrationStoreMixin
 from backend.persistence.completion import ProjectCompletionStoreMixin
 from backend.persistence.discussion_store import DiscussionStoreMixin
+from backend.persistence.idempotency import IdempotencyStoreMixin
 from backend.persistence.event_views import ACTIVITY_FILTER, message_search_text, project_tool_calls
 from backend.persistence.primitives import (
     DEFAULT_TEAM,
@@ -41,6 +42,7 @@ _writer_locks_guard = threading.Lock()
 
 
 class Store(
+    IdempotencyStoreMixin,
     ProjectRepositoryMixin,
     ConversationRepositoryMixin,
     HandoffRepositoryMixin,
@@ -232,15 +234,18 @@ class Store(
                 raise StoreError("not_found", "记录不存在", 404)
             return self._put(c, kind, object_id, {**obj, **changes}, obj.get("research_id"))
 
+    def _list(self, c, kind, research_id=None, **filters):
+        query = "SELECT data FROM documents WHERE kind=?"
+        params = [kind]
+        if research_id is not None:
+            query += " AND research_id=?"
+            params.append(research_id)
+        items = [json.loads(r[0]) for r in c.execute(query, params)]
+        return [x for x in items if all(x.get(k) == v for k, v in filters.items())]
+
     def list(self, kind, research_id=None, **filters):
         with self.connect() as c:
-            query = "SELECT data FROM documents WHERE kind=?"
-            params = [kind]
-            if research_id is not None:
-                query += " AND research_id=?"
-                params.append(research_id)
-            items = [json.loads(r[0]) for r in c.execute(query, params)]
-        return [x for x in items if all(x.get(k) == v for k, v in filters.items())]
+            return self._list(c, kind, research_id, **filters)
 
     def _emit(self, c, research_id, event_type, payload=None, **refs):
         seq = c.execute("SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE research_id=?", (research_id,)).fetchone()[0]
@@ -280,18 +285,6 @@ class Store(
             raise StoreError("deadline_reached", "研究总运行时间已到期")
         if generation is not None and generation != project["control_generation"]:
             raise StoreError("stale_generation", "控制代次已失效")
-
-    def idempotent(self, scope, request_id, payload, action):
-        request_hash = hashlib.sha256(canonical(payload).encode()).hexdigest()
-        with self.connect(True) as c:
-            row = c.execute("SELECT * FROM idempotency WHERE scope=? AND request_id=?", (scope, request_id)).fetchone()
-            if row:
-                if row["request_hash"] != request_hash:
-                    raise StoreError("idempotency_conflict", "相同请求 ID 的内容发生变化")
-                return json.loads(row["result"])
-            result = action(c)
-            c.execute("INSERT INTO idempotency VALUES(?,?,?,?)", (scope, request_id, request_hash, canonical(result)))
-            return result
 
 
 __all__ = [

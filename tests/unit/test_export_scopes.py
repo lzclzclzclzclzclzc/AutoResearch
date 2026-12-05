@@ -178,16 +178,22 @@ def test_all_export_preserves_existing_file_layout_and_full_project_evidence(exp
 def test_report_request_cannot_reuse_an_all_export_request_id(export_data, legacy_cache):
     data = export_data
     _, first = export_files(data, "all", request_id="same-request")
+    target_request_id = "same-request"
     if legacy_cache:
-        record = data.store.get("export", "same-request")
-        data.store.put("export", "same-request", {key: value for key, value in record.items() if key != "kind"}, data.research_id)
+        target_request_id = "legacy-same-request"
+        data.store.put(
+            "export",
+            target_request_id,
+            {key: value for key, value in first.items() if key != "kind"},
+            data.research_id,
+        )
     original_artifacts = len(data.store.list("artifact", data.research_id))
     response = data.client.post(f"/api/research/{data.research_id}/exports", json={
-        "kind": "report", "client_request_id": "same-request"})
+        "kind": "report", "client_request_id": target_request_id})
     assert response.status_code == 409, response.text
     assert response.json()["code"] == "idempotency_conflict"
     repeated = data.client.post(f"/api/research/{data.research_id}/exports", json={
-        "kind": "all", "client_request_id": "same-request"})
+        "kind": "all", "client_request_id": target_request_id})
     assert repeated.status_code == 200
     assert repeated.json()["artifact_id"] == first["artifact_id"]
     assert len(data.store.list("artifact", data.research_id)) == original_artifacts

@@ -50,31 +50,42 @@ def export(research_id: str, body: Export, request: Request):
     s = get_store(request)
     root = request.app.state.data_dir
     rid = require_request_id(request, body)
-    previous = s.get("export", rid)
-    if previous:
-        if previous.get("research_id") != research_id or previous.get("kind", "all") != body.kind:
-            raise StoreError("idempotency_conflict", "请求 ID 已用于其他研究或导出类型")
-        return previous
-    snapshot = s.snapshot(research_id)
-    records = _public(export_records(s, research_id, body.kind, snapshot))
-    attachments = export_artifacts(s, research_id, body.kind, records)
-    directory = root / "artifacts" / research_id
-    directory.mkdir(parents=True, exist_ok=True)
-    target = directory / f"export-{new_id()}.zip"
-    temporary = target.with_suffix(".tmp")
-    with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
-        for name, value in records.items():
-            archive.writestr(name, canonical(value))
-        for info in attachments:
-            _, source = s.artifact(info["artifact_id"])
-            archive.write(source, f"artifacts/{info['artifact_id']}/{source.name}")
-    os.replace(temporary, target)
-    registered = s.register_artifact(research_id, target, "application/zip", purpose="export")
-    result = {
-        "artifact_id": registered["artifact_id"],
-        "download_url": f"/api/artifacts/{registered['artifact_id']}?download=true",
-        "kind": body.kind,
-        "version": 1,
-    }
-    s.put("export", rid, result, research_id)
-    return result
+
+    def work():
+        snapshot = s.snapshot(research_id)
+        records = _public(export_records(s, research_id, body.kind, snapshot))
+        attachments = export_artifacts(s, research_id, body.kind, records)
+        directory = root / "artifacts" / research_id
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / f"export-{new_id()}.zip"
+        temporary = target.with_suffix(".tmp")
+        try:
+            with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
+                for name, value in records.items():
+                    archive.writestr(name, canonical(value))
+                for info in attachments:
+                    _, source = s.artifact(info["artifact_id"])
+                    archive.write(source, f"artifacts/{info['artifact_id']}/{source.name}")
+            os.replace(temporary, target)
+            registered = s.register_artifact(research_id, target, "application/zip", purpose="export")
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            target.unlink(missing_ok=True)
+            raise
+        return {
+            "artifact_id": registered["artifact_id"],
+            "download_url": f"/api/artifacts/{registered['artifact_id']}?download=true",
+            "kind": body.kind,
+            "research_id": research_id,
+            "version": 1,
+        }
+
+    return s.idempotent_io(
+        "export",
+        rid,
+        {"research_id": research_id, "kind": body.kind},
+        work,
+        legacy_kind="export",
+        legacy_match=lambda doc: doc.get("research_id") == research_id and doc.get("kind", "all") == body.kind,
+        conflict_message="请求 ID 已用于其他研究或导出类型",
+    )
