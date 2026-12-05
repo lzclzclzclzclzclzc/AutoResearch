@@ -125,8 +125,11 @@ class CredentialService:
             if not re.fullmatch(r"credential-[a-f0-9]{32}", ref):
                 raise StoreError("invalid_credential_reference", "凭据引用无效", 503)
             path = self.root / f"{ref}.dpapi"
-            if path.is_file():
-                return _dpapi(path.read_bytes(), False).decode("utf-8")
+            if not path.is_file():
+                return None
+            return _dpapi(path.read_bytes(), False).decode("utf-8")
+        if provider.get("configured"):
+            return None
         return os.environ.get("DEEPSEEK_API_KEY") if provider_id == "deepseek-default" else None
 
     def delete(self, provider_id):

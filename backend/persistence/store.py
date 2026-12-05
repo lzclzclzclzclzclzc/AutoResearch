@@ -64,28 +64,30 @@ class Store(
         self.path = self.data_dir / "business.sqlite"
         with _writer_locks_guard:
             self._write_lock = _writer_locks.setdefault(os.path.normcase(str(self.path)), threading.RLock())
-        with self.connect() as c:
-            ensure_wal(c)
-        with self.connect(True) as c:
-            init_schema(c)
-        if not self.get(DocKind.SETTINGS, "team"):
-            self.put(DocKind.SETTINGS, "team", {**DEFAULT_TEAM, "version": 1})
-        if not self.get(DocKind.PROVIDER, "deepseek-default"):
-            self.put(
-                DocKind.PROVIDER,
-                "deepseek-default",
-                {
-                    "id": "deepseek-default",
-                    "name": "DeepSeek",
-                    "display_name": "DeepSeek V4.1 Flash",
-                    "model": "deepseek-flash",
-                    "base_url": "https://api.deepseek.com/anthropic",
-                    "version": 1,
-                    "configured": False,
-                    "credential_version": 0,
-                    "test_status": "untested",
-                },
-            )
+        with self._write_lock:
+            with self.connect() as c:
+                ensure_wal(c)
+            with self.connect(True) as c:
+                init_schema(c)
+                if not self._get(c, DocKind.SETTINGS, "team"):
+                    self._put(c, DocKind.SETTINGS, "team", {**DEFAULT_TEAM, "version": 1})
+                if not self._get(c, DocKind.PROVIDER, "deepseek-default"):
+                    self._put(
+                        c,
+                        DocKind.PROVIDER,
+                        "deepseek-default",
+                        {
+                            "id": "deepseek-default",
+                            "name": "DeepSeek",
+                            "display_name": "DeepSeek V4.1 Flash",
+                            "model": "deepseek-flash",
+                            "base_url": "https://api.deepseek.com/anthropic",
+                            "version": 1,
+                            "configured": False,
+                            "credential_version": 0,
+                            "test_status": "untested",
+                        },
+                    )
 
     @contextmanager
     def connect(self, write: bool = False):

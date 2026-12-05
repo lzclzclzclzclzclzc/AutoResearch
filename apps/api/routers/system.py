@@ -5,7 +5,7 @@ import asyncio
 
 from fastapi import APIRouter, Request, Response
 
-from apps.api.deps import _worker_health, app_store, get_store, require_request_id, run_control
+from apps.api.deps import _public, _worker_health, app_store, get_store, require_request_id, run_control
 from apps.api.schemas import Team
 from backend.persistence import StoreError
 from backend.persistence.store import build_topology
@@ -31,7 +31,9 @@ async def health(request: Request):
     app = request.app
     try:
         ctrl = await run_control(app, "status")
-        control_health = {"available": True, **ctrl}
+        control_health = {"available": True, **{k: v for k, v in ctrl.items() if k != "projects"}}
+        if isinstance(ctrl.get("projects"), dict):
+            control_health["project_count"] = len(ctrl["projects"])
     except Exception:
         control_health = {"available": False, "code": "control_unavailable", "message": "独立控制通道不可达，启动门禁关闭"}
     try:
@@ -43,27 +45,30 @@ async def health(request: Request):
     from backend.adapters.dsh import runtime_availability
 
     runtime = await asyncio.to_thread(runtime_availability)
-    worker_health = _worker_health(worker)
+    worker_raw = _worker_health(worker)
+    worker_health = {k: v for k, v in worker_raw.items() if k not in {"pid", "owner", "dsh"}}
+    raw_runtime = (worker or {}).get("dsh", runtime)
+    runtime_health = {k: v for k, v in raw_runtime.items() if k != "dsh_bin"} if isinstance(raw_runtime, dict) else raw_runtime
     healthy = (
         database == "available"
         and control_health["available"]
         and not control_health.get("journal_unknown")
         and worker_health["available"]
     )
-    return {
+    return _public({
         "status": "ok" if healthy else "degraded",
         "database": database,
         "control": control_health,
         "worker": worker_health,
-        "runtime": (worker or {}).get("dsh", runtime),
+        "runtime": runtime_health,
         "version": "0.1.0",
-    }
+    })
 
 
 @router.get("/api/settings/team")
 def get_team(request: Request):
     team = get_store(request).get("settings", "team")
-    return {k: v for k, v in team.items() if k != "id"}
+    return _public({k: v for k, v in team.items() if k != "id"})
 
 
 @router.put("/api/settings/team")
@@ -93,11 +98,11 @@ async def resources():
 
     try:
         result = await asyncio.to_thread(RunnerClient().resources)
-        return {"available": True, **result}
+        return _public({"available": True, **result})
     except Exception:
-        return {
+        return _public({
             "available": False,
             "capacity": await asyncio.to_thread(detect_resources),
             "allocations": [],
             "message": "Runner 不可达，资源授权与实验启动已关闭",
-        }
+        })

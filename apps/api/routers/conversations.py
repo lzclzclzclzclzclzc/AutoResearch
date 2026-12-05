@@ -57,7 +57,7 @@ def timeline(research_id: str, request: Request, after: int = 0, limit: int = 20
     s = get_store(request)
     s.project(research_id)
     events = s.events(research_id, after, limit, detail=detail)
-    return {"items": events, "next_cursor": events[-1]["seq"] if events else after}
+    return _public({"items": events, "next_cursor": events[-1]["seq"] if events else after})
 
 
 @router.get("/api/research/{research_id}/tool-calls")
@@ -76,7 +76,7 @@ def tool_calls(
         conversation = s.get("conversation", conversation_id)
         if not conversation or conversation["research_id"] != research_id:
             raise StoreError("conversation_not_found", "会话不属于当前研究", 404)
-    return s.tool_calls(research_id, conversation_id, before, limit, q, at_seq)
+    return _public(s.tool_calls(research_id, conversation_id, before, limit, q, at_seq))
 
 
 @router.get("/api/research/{research_id}/events")
@@ -94,13 +94,18 @@ async def stream_events(research_id: str, request: Request, after: int = 0):
         while not await request.is_disconnected():
             try:
                 batch = await asyncio.to_thread(s.events, research_id, cursor, 200)
+            except StoreError as exc:
+                if exc.code == "storage_busy":
+                    await asyncio.sleep(0.5)
+                    continue
+                raise
             except sqlite3.Error:
                 yield 'event: storage.unavailable\ndata: {"code":"storage_unavailable"}\n\n'
                 return
             if batch:
                 for event in batch:
                     cursor = event["seq"]
-                    yield f"id: {cursor}\nevent: {event['type']}\ndata: {canonical(event)}\n\n"
+                    yield f"id: {cursor}\nevent: {event['type']}\ndata: {canonical(_public(event))}\n\n"
                 idle = 0
             else:
                 idle += 1
@@ -146,7 +151,7 @@ def conversation_messages(
     s = get_store(request)
     if not s.get("conversation", conversation_id):
         raise StoreError("conversation_not_found", "会话不存在", 404)
-    return s.messages(conversation_id, before, limit, q=q, at_seq=at_seq)
+    return _public(s.messages(conversation_id, before, limit, q=q, at_seq=at_seq))
 
 
 @router.get("/api/research/{research_id}/messages/{message_id}")
@@ -161,7 +166,7 @@ def referenced_message(research_id: str, message_id: str, request: Request, at_s
     if row:
         page = s.messages(row["conversation_id"], before=row["cursor"] + 1, limit=1, at_seq=at_seq)
         if page["items"] and page["items"][0]["message_id"] == message_id:
-            return page["items"][0]
+            return _public(page["items"][0])
     raise StoreError("message_not_found", "当前记录中找不到引用消息", 404)
 
 
@@ -185,4 +190,4 @@ def edge_messages(
 ):
     s = get_store(request)
     s.project(research_id)
-    return s.edge_messages(research_id, edge_id, before, min(max(limit, 1), 200), q=q, at_seq=at_seq)
+    return _public(s.edge_messages(research_id, edge_id, before, min(max(limit, 1), 200), q=q, at_seq=at_seq))

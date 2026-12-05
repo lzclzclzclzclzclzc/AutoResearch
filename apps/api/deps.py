@@ -17,7 +17,7 @@ def _public(value):
         return {
             k: _public(v)
             for k, v in value.items()
-            if k.lower() not in {"api_key", "secret", "credential_ref", "authorization", "capability", "gateway_capability", "csrf_token"}
+            if k.lower() not in {"api_key", "secret", "credential_ref", "authorization", "capability", "gateway_capability", "gateway_token", "csrf_token"}
         }
     if isinstance(value, list):
         return [_public(x) for x in value]

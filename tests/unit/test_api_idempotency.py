@@ -586,6 +586,8 @@ def test_failed_external_io_releases_reservation_for_safe_retry(tmp_path, monkey
     assert good_prov.status_code == 200
 
     # 2. provider_test failure (missing credential 422) releases reservation so retry succeeds
+    # Clear the mock credential_ref from step 1 so env fallback applies when DEEPSEEK_API_KEY is set below.
+    store.patch("provider", "deepseek-default", configured=False, credential_ref=None)
     bad_test = c.post("/api/settings/providers/deepseek-default/test", json={"client_request_id": "retry-test"})
     assert bad_test.status_code == 422 and bad_test.json()["code"] == "credential_missing"
     assert _idempotency_rows(store, "provider_test") == []

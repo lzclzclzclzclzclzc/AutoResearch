@@ -9,7 +9,7 @@ import os
 import httpx
 from fastapi import APIRouter, Request
 
-from apps.api.deps import app_store, get_store, require_request_id
+from apps.api.deps import _public, app_store, get_store, require_request_id
 from apps.api.schemas import MAX_PROVIDER_TEST_RESPONSE_BYTES, Input, Provider, _ResponseTooLargeError
 from backend.adapters.provider_endpoints import messages_url
 from backend.adapters.token_limits import CONNECTION_OUTPUT_TOKENS
@@ -24,7 +24,7 @@ router = APIRouter()
 def providers(request: Request):
     s = get_store(request)
     credentials = CredentialService(request.app.state.data_dir, s)
-    return {"items": [credentials.public(p) for p in s.list("provider")]}
+    return {"items": [_public(credentials.public(p)) for p in s.list("provider")]}
 
 
 @router.put("/api/settings/providers/{provider_id}")

@@ -54,7 +54,7 @@ def research_configuration(research_id: str, request: Request):
     if project.get("deleted_at"):
         raise StoreError("research_deleted", "请先从已删除记录中恢复该任务", 404)
     team = project["config_snapshot"]["team"]
-    return {
+    return _public({
         "research_id": research_id,
         "title": project["title"],
         "topic": project["topic"],
@@ -66,7 +66,7 @@ def research_configuration(research_id: str, request: Request):
         "model_concurrency": team["model_concurrency"],
         "experiment_concurrency": team["experiment_concurrency"],
         "provider_config_id": project["provider_config_id"],
-    }
+    })
 
 
 @router.delete("/api/research/{research_id}")
@@ -103,14 +103,14 @@ def submission(research_id: str, submission_id: str, request: Request):
     if not item or item.get("research_id") != research_id:
         raise StoreError("submission_not_found", "该研究中找不到提交包", 404)
     spec = s.get("spec", item.get("spec_id", "")) or s.get("experiment_spec", item.get("spec_id", ""))
-    return {**item, "spec": spec, "verifications": s.list("verification", research_id, submission_version_id=submission_id)}
+    return _public({**item, "spec": spec, "verifications": s.list("verification", research_id, submission_version_id=submission_id)})
 
 
 @router.get("/api/research/{research_id}/memory")
 def memory(research_id: str, request: Request):
     s = get_store(request)
     p = s.project(research_id)
-    return {"version": p.get("memory_version", 0), "items": s.list("memory_node", research_id), "history": s.list("memory_version", research_id)}
+    return _public({"version": p.get("memory_version", 0), "items": s.list("memory_node", research_id), "history": s.list("memory_version", research_id)})
 
 
 @router.post("/api/research/{research_id}/commands", status_code=202)
@@ -235,7 +235,7 @@ async def terminate(research_id: str, body: Input, request: Request):
 @router.get("/api/research/{research_id}/control-status")
 async def control_status(research_id: str, request: Request):
     try:
-        return await run_control(request.app, "status", research_id)
+        return _public(await run_control(request.app, "status", research_id))
     except Exception:
         return JSONResponse(
             {"code": "control_unavailable", "message": "独立控制状态不可达，执行停止状态未确认", "confirmed": False},
@@ -247,9 +247,9 @@ async def control_status(research_id: str, request: Request):
 async def command_status(command_id: str, request: Request):
     app = request.app
     if command_id in app.state.stop_commands:
-        return {"command_id": command_id, **(await run_control(app, "status", app.state.stop_commands[command_id]))}
+        return _public({"command_id": command_id, **(await run_control(app, "status", app.state.stop_commands[command_id]))})
     s = await asyncio.to_thread(app_store, app)
     item = await asyncio.to_thread(s.get_idempotent_result, "command", command_id, legacy_kind="command")
     if not item:
         raise StoreError("command_not_found", "命令不存在；停止命令请查询项目独立控制状态", 404)
-    return item
+    return _public(item)

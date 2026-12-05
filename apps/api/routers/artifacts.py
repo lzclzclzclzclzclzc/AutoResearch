@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import hashlib
-import os
+import tempfile
 import zipfile
+from pathlib import Path
 
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
@@ -55,23 +56,17 @@ def export(research_id: str, body: Export, request: Request):
         snapshot = s.snapshot(research_id)
         records = _public(export_records(s, research_id, body.kind, snapshot))
         attachments = export_artifacts(s, research_id, body.kind, records)
-        directory = root / "artifacts" / research_id
-        directory.mkdir(parents=True, exist_ok=True)
-        target = directory / f"export-{new_id()}.zip"
-        temporary = target.with_suffix(".tmp")
-        try:
-            with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as archive:
+        artifacts_root = root / "artifacts"
+        artifacts_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".export-", dir=artifacts_root) as staging_dir:
+            target = Path(staging_dir) / f"export-{new_id()}.zip"
+            with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
                 for name, value in records.items():
                     archive.writestr(name, canonical(value))
                 for info in attachments:
                     _, source = s.artifact(info["artifact_id"])
                     archive.write(source, f"artifacts/{info['artifact_id']}/{source.name}")
-            os.replace(temporary, target)
             registered = s.register_artifact(research_id, target, "application/zip", purpose="export")
-        except BaseException:
-            temporary.unlink(missing_ok=True)
-            target.unlink(missing_ok=True)
-            raise
         return {
             "artifact_id": registered["artifact_id"],
             "download_url": f"/api/artifacts/{registered['artifact_id']}?download=true",
